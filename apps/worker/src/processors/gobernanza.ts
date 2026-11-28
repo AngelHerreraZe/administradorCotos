@@ -3,8 +3,19 @@ import { Colas, type PayloadGobernanza } from '@admcotos/shared';
 import { type ConnectionOptions, type Job, Queue, Worker } from 'bullmq';
 import type { Logger } from 'pino';
 
-/** Abre/cierra votaciones por fecha y marca el SLA vencido de tickets. Idempotente (solo transiciones). */
+/**
+ * Abre/cierra votaciones por fecha, marca el SLA vencido de tickets y expira pases de visita vencidos.
+ * Idempotente (solo transiciones).
+ */
 export async function procesarGobernanza(prisma: PrismaClient, payload: PayloadGobernanza, log: Logger) {
+  if (payload.accion === 'pases') {
+    // Libera su código del índice único de códigos activos y los saca de la lista blanca de los hubs.
+    const expirados = await prisma.$executeRaw`
+      UPDATE invitaciones_acceso SET estado = 'expirado'
+       WHERE estado = 'activo' AND valido_hasta IS NOT NULL AND valido_hasta < now()`;
+    if (expirados) log.info({ expirados }, 'pases de visita expirados');
+    return { expirados };
+  }
   if (payload.accion === 'votaciones') {
     const abiertas = await prisma.$executeRaw`
       UPDATE votaciones SET estado = 'activa'
@@ -34,6 +45,11 @@ export async function iniciarGobernanza(opts: { prisma: PrismaClient; connection
     'gobernanza-sla-tickets',
     { pattern: '0 8 * * *', tz: 'America/Mexico_City' },
     { name: 'sla_tickets', data: { accion: 'sla_tickets' } },
+  );
+  await queue.upsertJobScheduler(
+    'gobernanza-pases',
+    { pattern: '15 * * * *' },
+    { name: 'pases', data: { accion: 'pases' } },
   );
   const worker = new Worker(
     'gobernanza',

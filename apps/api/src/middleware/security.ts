@@ -3,7 +3,7 @@ import { bodyLimit } from 'hono/body-limit';
 import { cors } from 'hono/cors';
 import { secureHeaders } from 'hono/secure-headers';
 import type { Env } from '../env.ts';
-import type { AppEnv } from '../types.ts';
+import type { AppEnv, CacheMarca } from '../types.ts';
 import { problema } from './errors.ts';
 
 /**
@@ -38,10 +38,30 @@ export function seguridadBase(): MiddlewareHandler<AppEnv>[] {
   ];
 }
 
-/** CORS por lista blanca exacta (modern-web-guidance › validate-origins). Solo rutas autenticadas/públicas web. */
-export function seguridadCors(env: Env): MiddlewareHandler<AppEnv> {
+/**
+ * Origen https normalizado o null (modern-web-guidance › validate-origins): se parsea con URL, se
+ * rechaza "null" y todo lo que no sea exactamente scheme://host[:puerto]; nunca startsWith/endsWith.
+ */
+export function origenNormalizado(origen: string): string | null {
+  try {
+    const u = new URL(origen);
+    return u.origin !== 'null' && u.protocol === 'https:' && u.origin === origen ? u.origin : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * CORS por lista blanca exacta: `CORS_ORIGINS` más los dominios propios **verificados** de cada
+ * despacho (conjunto en Redis que mantiene el worker; si Redis falla, se niega).
+ */
+export function seguridadCors(env: Env, cacheMarca?: CacheMarca): MiddlewareHandler<AppEnv> {
   return cors({
-    origin: (origin) => (env.CORS_ORIGINS.includes(origin) ? origin : null),
+    origin: async (origin) => {
+      if (env.CORS_ORIGINS.includes(origin)) return origin;
+      const normal = cacheMarca ? origenNormalizado(origin) : null;
+      return normal && (await cacheMarca?.origenPermitido(normal).catch(() => false)) ? normal : null;
+    },
     allowMethods: ['GET', 'POST', 'PATCH', 'PUT', 'DELETE'],
     allowHeaders: ['Authorization', 'Content-Type', 'Idempotency-Key', 'X-Request-Id', 'X-Coto-Id'],
     exposeHeaders: ['X-Request-Id'],

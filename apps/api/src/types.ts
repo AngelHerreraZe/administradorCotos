@@ -20,6 +20,14 @@ export interface AuthContext {
   usuarioId: string;
   authId: string;
   aal: AalLevel;
+  /** Llave de partner (usuario técnico): su límite de tasa es por llave y tier, no por usuario. */
+  partner?: true;
+}
+
+/** Marca blanca y dominios propios verificados: los mantiene el worker en Redis (la API no consulta la BD sin tenant). */
+export interface CacheMarca {
+  marca(host: string): Promise<string | null>;
+  origenPermitido(origen: string): Promise<boolean>;
 }
 
 export interface AuthPreRegistroContext {
@@ -86,6 +94,7 @@ export interface Deps {
   conekta?: ConektaDeps;
   cfdi?: ClienteCfdiApi;
   stripe?: StripeDeps;
+  cacheMarca?: CacheMarca;
 }
 
 /** Variables de contexto de Hono disponibles en cada petición. */

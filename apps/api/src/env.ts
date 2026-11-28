@@ -47,6 +47,12 @@ const Schema = z.object({
   STRIPE_PORTAL_RETURN_URL: z.url({ protocol: /^https?$/ }).optional(),
   /** Llave que Evolution API envía en el header `apikey` de sus webhooks (se compara por hash). */
   EVOLUTION_WEBHOOK_APIKEY: z.string().min(32).optional(),
+  /** Ed25519 (PKCS#8 PEM; se aceptan `\n` literales) para firmar la lista blanca offline de los hubs IoT. */
+  IOT_LISTA_PRIVATE_KEY: z
+    .string()
+    .transform((s) => s.replace(/\\n/g, '\n'))
+    .pipe(z.string().includes('-----BEGIN PRIVATE KEY-----'))
+    .optional(),
 });
 
 export type Env = z.infer<typeof Schema>;

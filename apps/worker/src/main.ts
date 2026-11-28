@@ -1,10 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { crearClienteIa } from '@admcotos/ai';
 import { crearClienteCfdi } from '@admcotos/cfdi';
 import { assertRestrictedRole, createPrisma } from '@admcotos/db';
 import { crearClienteConekta, crearClienteStripe } from '@admcotos/payments';
 import { keyringFromEnv } from '@admcotos/security';
 import { OPCIONES_JOB_CORREO, type PayloadCorreo } from '@admcotos/shared';
-import { crearClienteS3, subirObjeto } from '@admcotos/storage';
+import { anclarObjeto, crearClienteS3, subirObjeto } from '@admcotos/storage';
 import { EvolutionApiClient } from '@admcotos/whatsapp';
 import { Queue } from 'bullmq';
 import { Redis } from 'ioredis';
@@ -15,9 +16,11 @@ import { iniciarAutopay } from './processors/autopay.ts';
 import { iniciarBilling } from './processors/billing.ts';
 import { iniciarBot } from './processors/bot.ts';
 import { iniciarCfdi } from './processors/cfdi.ts';
+import { crearClienteCloudflare, iniciarContinuidad } from './processors/continuidad.ts';
 import { iniciarCorreo } from './processors/correo.ts';
 import { iniciarFinanzas } from './processors/finanzas.ts';
 import { iniciarGobernanza } from './processors/gobernanza.ts';
+import { iniciarPuenteIot } from './processors/iot.ts';
 import { iniciarNotificaciones } from './processors/notificaciones.ts';
 import { iniciarPagosWebhook } from './processors/pagos-webhook.ts';
 
@@ -172,6 +175,50 @@ if (
     subir: (llave, bytes, contentType) => subirObjeto(s3, bucket, llave, bytes, contentType),
   });
   cerrables.push(worker);
+}
+
+if (env.WORKER_QUEUES.includes('continuidad') && env.BASE_DOMAIN) {
+  const { S3_ANCLA_BUCKET: bucket, S3_ENDPOINT, S3_ACCESS_KEY_ID, S3_SECRET_ACCESS_KEY } = env;
+  const s3 =
+    bucket && S3_ENDPOINT && S3_ACCESS_KEY_ID && S3_SECRET_ACCESS_KEY
+      ? crearClienteS3({
+          endpoint: S3_ENDPOINT,
+          region: env.S3_REGION,
+          accessKeyId: S3_ACCESS_KEY_ID,
+          secretAccessKey: S3_SECRET_ACCESS_KEY,
+        })
+      : undefined;
+  const { queue, worker } = await iniciarContinuidad({
+    prisma,
+    connection,
+    log,
+    redis: connection,
+    baseDomain: env.BASE_DOMAIN,
+    ...(env.CLOUDFLARE_API_TOKEN && env.CLOUDFLARE_ZONE_ID
+      ? { cloudflare: crearClienteCloudflare(env.CLOUDFLARE_API_TOKEN, env.CLOUDFLARE_ZONE_ID) }
+      : {}),
+    ...(s3 && bucket
+      ? {
+          anclar: (llave: string, cuerpo: string) =>
+            anclarObjeto(s3, bucket, llave, cuerpo, new Date(Date.now() + env.ANCLA_RETENCION_DIAS * 86_400_000)),
+        }
+      : {}),
+  });
+  cerrables.push(worker, queue);
+}
+if (env.WORKER_QUEUES.includes('iot') && env.MQTT_URL && env.MQTT_CA_PATH && env.MQTT_CERT_PATH && env.MQTT_KEY_PATH) {
+  cerrables.push(
+    iniciarPuenteIot({
+      prisma,
+      log,
+      config: {
+        url: env.MQTT_URL,
+        ca: readFileSync(env.MQTT_CA_PATH, 'utf8'),
+        cert: readFileSync(env.MQTT_CERT_PATH, 'utf8'),
+        key: readFileSync(env.MQTT_KEY_PATH, 'utf8'),
+      },
+    }),
+  );
 }
 
 log.info('worker listo');

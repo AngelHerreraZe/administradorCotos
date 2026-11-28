@@ -174,6 +174,12 @@ export async function iniciarEscenarioE2E(): Promise<EscenarioE2E> {
     log: pino({ level: 'silent' }),
     jwks,
     limitador: { async consumir() {} },
+    // S3 falso: las rutas de archivos llegan a la autorización (RLS) como en producción.
+    storage: {
+      llaveParaArchivo: (o, c, cat) => `${o}/${c}/${cat}/${crypto.randomUUID()}.pdf`,
+      urlDeSubida: async ({ llave }) => ({ url: 'https://s3.e2e/up', fields: {}, expiraEnSegundos: 300, llave }),
+      urlDeDescarga: async ({ llave }) => ({ url: `https://s3.e2e/${llave}`, expiraEnSegundos: 120 }),
+    },
     encolarCorreo: async (payload) => {
       if (errorSiguienteCorreo) {
         const err = errorSiguienteCorreo;

@@ -13,6 +13,7 @@
   "dependencies": {
     "@admcotos/cfdi": "*",
     "@admcotos/db": "*",
+    "@admcotos/iot": "*",
     "@admcotos/payments": "*",
     "@admcotos/security": "*",
     "@admcotos/shared": "*",

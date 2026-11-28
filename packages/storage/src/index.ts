@@ -126,6 +126,30 @@ export async function urlDeDescarga(
   );
 }
 
+/**
+ * Ancla inmutable (WORM): Object Lock en modo COMPLIANCE hasta `retenerHasta`. Ni la cuenta raíz
+ * puede borrarla antes. El bucket debe crearse con Object Lock habilitado (y versionado).
+ */
+export async function anclarObjeto(
+  s3: S3Client,
+  bucket: string,
+  llave: string,
+  cuerpo: string,
+  retenerHasta: Date,
+): Promise<void> {
+  await s3.send(
+    new PutObjectCommand({
+      Bucket: bucket,
+      Key: validarLlaveObjeto(llave),
+      Body: cuerpo,
+      ContentType: 'application/json',
+      ObjectLockMode: 'COMPLIANCE',
+      ObjectLockRetainUntilDate: retenerHasta,
+      ChecksumAlgorithm: 'SHA256',
+    }),
+  );
+}
+
 /** Sube directamente un objeto privado desde workers (ej. XML y PDF timbrados). */
 export async function subirObjeto(
   s3: S3Client,

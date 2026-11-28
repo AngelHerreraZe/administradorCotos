@@ -9,12 +9,14 @@ import {
   type PayloadNotificaciones,
   type PayloadPagosWebhook,
   type PayloadWhatsappEntrante,
+  REDIS_MARCA,
 } from '@admcotos/shared';
 import { type JobsOptions, Queue } from 'bullmq';
 import { Redis } from 'ioredis';
 import type { Logger } from 'pino';
 import { crearLimitadorTasa } from '../middleware/rate-limit.ts';
 import type {
+  CacheMarca,
   EncoladorBilling,
   EncoladorCfdi,
   EncoladorCorreo,
@@ -80,6 +82,7 @@ export function crearRecursosRedis(
   encolarBilling: EncoladorBilling;
   encolarNotificaciones: EncoladorNotificaciones;
   encolarWhatsappEntrante: EncoladorWhatsappEntrante;
+  cacheMarca: CacheMarca;
   cerrar: () => Promise<void>;
 } {
   const redisRate = crearConexionFailFast(redisUrl, log, 'rate-limit');
@@ -105,6 +108,10 @@ export function crearRecursosRedis(
 
   return {
     limitador: crearLimitadorTasa(redisRate),
+    cacheMarca: {
+      marca: (host) => redisRate.hget(REDIS_MARCA.hosts, host),
+      origenPermitido: async (origen) => (await redisRate.sismember(REDIS_MARCA.cors, origen)) === 1,
+    },
     encolarCorreo: crearEncolador<PayloadCorreo>('correo', colaCorreo, redisCola, OPCIONES_JOB_CORREO, timeoutColaMs),
     encolarPagosWebhook: crearEncolador<PayloadPagosWebhook>(
       'pagosWebhook',

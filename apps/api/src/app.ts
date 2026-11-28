@@ -1,10 +1,17 @@
 import { OpenAPIHono } from '@hono/zod-openapi';
 import { requestId } from 'hono/request-id';
-import { autenticacion, autenticacionPreRegistro, crearResolvedorUsuario } from './middleware/auth.ts';
+import {
+  autenticacion,
+  autenticacionPreRegistro,
+  crearResolvedorPartner,
+  crearResolvedorUsuario,
+} from './middleware/auth.ts';
 import { manejarError, noEncontrado, validacion } from './middleware/errors.ts';
 import { registroPeticiones } from './middleware/logging.ts';
 import { limiteTasaPorIp, limiteTasaPorUsuario } from './middleware/rate-limit.ts';
 import { seguridadBase, seguridadCors } from './middleware/security.ts';
+import { accesosRoutes } from './modules/accesos/routes.ts';
+import { amenidadesRoutes } from './modules/amenidades/routes.ts';
 import { autopayRoutes } from './modules/autopay/routes.ts';
 import { billingRoutes } from './modules/billing/routes.ts';
 import { cargosRoutes } from './modules/cargos/routes.ts';
@@ -15,10 +22,13 @@ import { cotosRoutes } from './modules/cotos/routes.ts';
 import { egresosRoutes } from './modules/egresos/routes.ts';
 import { estadoCuentaRoutes } from './modules/estado-cuenta/routes.ts';
 import { invitacionesPreRegistroRoutes, invitacionesRoutes } from './modules/invitaciones/routes.ts';
+import { dispositivosRoutes, iotRoutes } from './modules/iot/routes.ts';
+import { marcaRoutes } from './modules/marca/routes.ts';
 import { meRoutes } from './modules/me/routes.ts';
 import { miembrosRoutes } from './modules/miembros/routes.ts';
 import { orgsRoutes } from './modules/orgs/routes.ts';
 import { pagosRoutes } from './modules/pagos/routes.ts';
+import { partnersRoutes } from './modules/partners/routes.ts';
 import { reportesRoutes } from './modules/reportes/routes.ts';
 import { sectoresRoutes } from './modules/sectores/routes.ts';
 import { ticketsRoutes } from './modules/tickets/routes.ts';
@@ -39,6 +49,11 @@ export function createApp(deps: Deps) {
     scheme: 'bearer',
     bearerFormat: 'JWT',
   });
+  app.openAPIRegistry.registerComponent('securitySchemes', 'dispositivo', {
+    type: 'http',
+    scheme: 'bearer',
+    description: 'Llave `ac_dev_…` del dispositivo IoT',
+  });
 
   app.use(requestId({ headerName: 'X-Request-Id' }));
   app.use(registroPeticiones(deps.log));
@@ -47,7 +62,7 @@ export function createApp(deps: Deps) {
   // Webhooks públicos: fuera de autenticación y fuera de CORS.
   app.route('/webhooks', webhooksRoutes(deps));
 
-  const corsMw = seguridadCors(deps.env);
+  const corsMw = seguridadCors(deps.env, deps.cacheMarca);
   app.use('/health/*', corsMw);
   app.use('/api/*', corsMw);
   app.use('/openapi.json', corsMw);
@@ -65,11 +80,24 @@ export function createApp(deps: Deps) {
   preRegistro.route('/', invitacionesPreRegistroRoutes(deps));
   app.route('/api/v1', preRegistro);
 
+  // Sin JWT, antes del router privado: hubs IoT (llave `ac_dev_`) y marca blanca pública.
+  const publico = new OpenAPIHono<AppEnv>({ defaultHook: validacion });
+  publico.use('/iot/*', porIp);
+  publico.use('/marca', porIp);
+  publico.route('/', iotRoutes(deps));
+  publico.route('/', marcaRoutes(deps));
+  app.route('/api/v1', publico);
+
   const privado = new OpenAPIHono<AppEnv>({ defaultHook: validacion });
   privado.use(
     '*',
     porIp,
-    autenticacion({ ...authBase, resolverUsuario: crearResolvedorUsuario(deps.prisma) }),
+    autenticacion({
+      ...authBase,
+      resolverUsuario: crearResolvedorUsuario(deps.prisma),
+      resolverPartner: crearResolvedorPartner(deps.prisma),
+      limitador: deps.limitador,
+    }),
     porUsuario,
   );
   privado.route('/', meRoutes(deps));
@@ -91,6 +119,10 @@ export function createApp(deps: Deps) {
   privado.route('/', comunicadosRoutes(deps));
   privado.route('/', ticketsRoutes(deps));
   privado.route('/', votacionesRoutes(deps));
+  privado.route('/', accesosRoutes(deps));
+  privado.route('/', dispositivosRoutes(deps));
+  privado.route('/', amenidadesRoutes(deps));
+  privado.route('/', partnersRoutes(deps));
   app.route('/api/v1', privado);
 
   if (deps.env.API_DOCS) {

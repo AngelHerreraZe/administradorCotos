@@ -112,10 +112,22 @@ export const Colas = {
     texto: z.string().max(4_000).optional(),
     media: z.object({ tipo: z.enum(['imagen', 'documento']), mimetype: z.string().max(100) }).optional(),
   }),
-  /** Jobs programados de gobernanza: abrir/cerrar votaciones por fecha y marcar SLA vencido de tickets. */
+  /** Jobs programados de gobernanza: votaciones por fecha, SLA vencido de tickets y pases vencidos. */
   gobernanza: z.object({
-    accion: z.enum(['votaciones', 'sla_tickets']),
+    accion: z.enum(['votaciones', 'sla_tickets', 'pases']),
   }),
+  /** Continuidad (F5): dominios propios (Cloudflare + caché de marca/CORS), particiones y ancla de auditoría. */
+  continuidad: z.object({
+    accion: z.enum(['dominios', 'particiones', 'ancla']),
+  }),
+} as const;
+
+/** Llaves de Redis que el worker escribe y la API solo lee (marca blanca y CORS dinámico). */
+export const REDIS_MARCA = {
+  /** HASH host → JSON de marca (subdominio del despacho o dominio propio verificado). */
+  hosts: 'marca:hosts',
+  /** SET de orígenes https de dominios propios verificados. */
+  cors: 'cors:dominios',
 } as const;
 
 export type Cola = keyof typeof Colas;
@@ -128,6 +140,7 @@ export type PayloadBilling = z.infer<typeof Colas.billing>;
 export type PayloadNotificaciones = z.infer<typeof Colas.notificaciones>;
 export type PayloadWhatsappEntrante = z.infer<typeof Colas.whatsappEntrante>;
 export type PayloadGobernanza = z.infer<typeof Colas.gobernanza>;
+export type PayloadContinuidad = z.infer<typeof Colas.continuidad>;
 
 export const OPCIONES_JOB_CORREO = {
   attempts: 5,

@@ -1363,3 +1363,254 @@ test('comunicación F4: segmento de morosos privado, lectura propia, bot resuelv
   assert.equal((await como(u.ownerB, `SELECT * FROM app.resultados_votacion($1)`, [vot])).length, 0);
   assert.equal((await como(u.comiteA1, `SELECT * FROM app.resultados_votacion($1)`, [vot], { coto: A2 })).length, 0);
 });
+
+test('F5: particiones de accesos, IoT por llave, reglas de amenidades, dominio verificado y llaves de partner', async () => {
+  const comoWorker = (sql: string, params: unknown[] = []) =>
+    db.transaction(async (tx) => {
+      await tx.query('SET LOCAL ROLE app_worker');
+      return (await tx.query<Fila>(sql, params)).rows;
+    });
+  const mes = new Date().toISOString().slice(0, 7).replace('-', '');
+
+  // ── 5.6 Particiones: solo por la tabla padre; el worker purga por DROP (DELETE sigue prohibido) ──
+  assert.equal(
+    (await db.query<Fila>(`SELECT relkind FROM pg_class WHERE relname = 'registros_acceso'`)).rows[0].relkind,
+    'p',
+  );
+  await assert.rejects(como(u.guardA1, `SELECT count(*) FROM registros_acceso_${mes}`), /permission denied/);
+  await assert.rejects(como(u.adminA1, `SELECT * FROM app.mantener_particiones_acceso()`), /permission denied/);
+  await db.exec(`CREATE TABLE registros_acceso_202001 PARTITION OF registros_acceso FOR VALUES FROM ('2020-01-01') TO ('2020-02-01');
+    INSERT INTO registros_acceso (coto_id, tipo_persona, autorizado, fecha_hora) VALUES ('${A1}', 'visitante', true, '2020-01-15');`);
+  await assert.rejects(db.query(`DELETE FROM registros_acceso WHERE fecha_hora < '2020-02-01'`), /solo inserción/);
+  const [mant] = await comoWorker(`SELECT * FROM app.mantener_particiones_acceso()`);
+  assert.ok(mant.eliminadas >= 1);
+  assert.equal((await db.query<Fila>(`SELECT to_regclass('registros_acceso_202001') AS r`)).rows[0].r, null);
+  assert.equal((await comoWorker(`SELECT * FROM app.mantener_particiones_acceso()`))[0].creadas, 0); // idempotente
+
+  // ── 5.1 Caseta idempotente: el reintento con la misma llave no consume otro uso ni deja otro registro ──
+  const tokenUno = crypto.randomBytes(32).toString('base64url');
+  await como(
+    u.propA1,
+    `INSERT INTO invitaciones_acceso (coto_id, unidad_id, creado_por, nombre_invitado, tipo, token_hash, max_usos)
+     VALUES ($1, $2, $3, 'Rosa Díaz Luna', 'unico', $4, 1)`,
+    [A1, UA1, u.propA1, sha(tokenUno)],
+  );
+  const validarCon = (clave: string | null) =>
+    como(u.guardA1, `SELECT * FROM app.validar_acceso($1, $2, NULL, $3)`, [A1, sha(tokenUno), clave]).then((r) => r[0]);
+  const claveVal = crypto.randomUUID();
+  assert.deepEqual(await validarCon(claveVal), {
+    autorizado: true,
+    motivo: 'Adelante',
+    invitado: 'Rosa',
+    unidad: '101',
+  });
+  assert.deepEqual(await validarCon(claveVal), {
+    autorizado: true,
+    motivo: 'Adelante',
+    invitado: 'Rosa',
+    unidad: '101',
+  });
+  const registrosClave = await db.query<Fila>(`SELECT count(*)::int AS n FROM registros_acceso WHERE evento_id = $1`, [
+    claveVal,
+  ]);
+  assert.equal(registrosClave.rows[0].n, 1);
+  assert.equal(
+    (await db.query<Fila>(`SELECT usos_actuales FROM invitaciones_acceso WHERE token_hash = $1`, [sha(tokenUno)]))
+      .rows[0].usos_actuales,
+    1,
+  );
+  assert.equal((await validarCon(crypto.randomUUID())).autorizado, false); // otra llave: el pase ya se usó
+  // La llave es por guardia: otro usuario no reutiliza el resultado ajeno (y además no tiene caseta)
+  await assert.rejects(
+    como(u.propA1, `SELECT * FROM app.validar_acceso($1, $2, NULL, $3)`, [A1, sha(tokenUno), claveVal]),
+    /Sin permiso/,
+  );
+
+  // ── 5.1 Expiración (job de gobernanza con app_worker): libera el código vencido para otro pase ──
+  await db.query(
+    `INSERT INTO invitaciones_acceso (coto_id, unidad_id, creado_por, nombre_invitado, tipo, token_hash, codigo_numerico,
+                                      valido_desde, valido_hasta)
+     VALUES ($1, $2, $3, 'Vencido', 'temporal', $4, '777777', now() - interval '3 days', now() - interval '1 day'),
+            ($1, $2, $3, 'Permanente', 'frecuente', $5, NULL, now() - interval '3 days', NULL)`,
+    [A1, UA1, u.propA1, sha('vencido'), sha('permanente')],
+  );
+  await comoWorker(`UPDATE invitaciones_acceso SET estado = 'expirado'
+                     WHERE estado = 'activo' AND valido_hasta IS NOT NULL AND valido_hasta < now()`);
+  const estados = await db.query<Fila>(
+    `SELECT nombre_invitado, estado FROM invitaciones_acceso WHERE token_hash IN ($1, $2) ORDER BY nombre_invitado`,
+    [sha('vencido'), sha('permanente')],
+  );
+  assert.deepEqual(estados.rows, [
+    { nombre_invitado: 'Permanente', estado: 'activo' },
+    { nombre_invitado: 'Vencido', estado: 'expirado' },
+  ]);
+  await como(
+    u.propA1,
+    `INSERT INTO invitaciones_acceso (coto_id, unidad_id, creado_por, nombre_invitado, tipo, token_hash, codigo_numerico, valido_hasta)
+     VALUES ($1, $2, $3, 'Nuevo', 'temporal', $4, '777777', now() + interval '1 day')`,
+    [A1, UA1, u.propA1, sha('nuevo-777777')],
+  ); // el código vencido ya no bloquea
+
+  // ── 5.2 IoT: la llave es la identidad; eventos idempotentes; pase usado offline suma usos ──
+  const llave = 'ac_dev_prueba';
+  const [{ id: disp }] = await como(
+    u.adminA1,
+    `INSERT INTO dispositivos_iot (coto_id, nombre, tipo, api_key_hash) VALUES ($1, 'Pluma 1', 'hub', $2) RETURNING id`,
+    [A1, sha(llave)],
+  );
+  await assert.rejects(
+    como(u.guardA1, `INSERT INTO dispositivos_iot (coto_id, nombre, tipo) VALUES ($1, 'X', 'hub')`, [A1]),
+    /row-level security/,
+  );
+  assert.deepEqual(await como(null, `SELECT * FROM app.dispositivo_por_llave($1)`, [sha(llave)]), [
+    { dispositivo_id: disp, coto_id: A1, tipo: 'hub' },
+  ]);
+  const tokenOffline = crypto.randomBytes(32).toString('base64url');
+  await como(
+    u.propA1,
+    `INSERT INTO invitaciones_acceso (coto_id, unidad_id, creado_por, nombre_invitado, tipo, token_hash, max_usos)
+     VALUES ($1, $2, $3, 'Ana Ruiz', 'unico', $4, 1)`,
+    [A1, UA1, u.propA1, sha(tokenOffline)],
+  );
+  const tokenB = crypto.randomBytes(32).toString('base64url');
+  await como(
+    u.propB1,
+    `INSERT INTO invitaciones_acceso (coto_id, unidad_id, creado_por, nombre_invitado, tipo, token_hash) VALUES ($1, $2, $3, 'Beto', 'unico', $4)`,
+    [B1, UB1, u.propB1, sha(tokenB)],
+  );
+  const lista = (await como(null, `SELECT token_hash FROM app.lista_blanca_iot($1)`, [sha(llave)])).map(
+    (r: Fila) => r.token_hash,
+  );
+  assert.ok(lista.includes(sha(tokenOffline)));
+  assert.ok(!lista.includes(sha(tokenB))); // nunca pases de otro coto
+  const ahora = new Date().toISOString();
+  const eventos = JSON.stringify([
+    {
+      evento_id: 'e1',
+      fecha_hora: ahora,
+      tipo_movimiento: 'entrada',
+      tipo_persona: 'visitante',
+      metodo: 'qr',
+      autorizado: true,
+      token_hash: sha(tokenOffline),
+    },
+    // pase de otro coto: se registra el evento pero no se liga ni consume ese pase
+    {
+      evento_id: 'e2',
+      fecha_hora: ahora,
+      tipo_movimiento: 'entrada',
+      tipo_persona: 'visitante',
+      metodo: 'qr',
+      autorizado: true,
+      token_hash: sha(tokenB),
+    },
+  ]);
+  const registrar = () => como(null, `SELECT * FROM app.registrar_eventos_iot($1, $2::jsonb)`, [sha(llave), eventos]);
+  assert.deepEqual(await registrar(), [{ recibidos: 2, nuevos: 2 }]);
+  assert.deepEqual(await registrar(), [{ recibidos: 2, nuevos: 0 }]); // reenvío del lote offline
+  const usos = async (token: string) =>
+    (await db.query<Fila>(`SELECT usos_actuales, estado FROM invitaciones_acceso WHERE token_hash = $1`, [sha(token)]))
+      .rows[0];
+  assert.deepEqual(await usos(tokenOffline), { usos_actuales: 1, estado: 'usado' });
+  assert.deepEqual(await usos(tokenB), { usos_actuales: 0, estado: 'activo' });
+  assert.equal(await contar(u.propA1, `registros_acceso WHERE dispositivo_id = '${disp}'`), 1); // solo lo de su unidad
+  await assert.rejects(
+    como(null, `SELECT * FROM app.registrar_eventos_dispositivo($1, '[]')`, [disp]),
+    /permission denied/,
+  );
+  await assert.rejects(
+    comoWorker(`SELECT * FROM app.registrar_eventos_iot($1, '[]')`, [sha(llave)]),
+    /permission denied/,
+  );
+  await como(u.adminA1, `UPDATE dispositivos_iot SET estado = 'revocado' WHERE id = $1`, [disp]);
+  await assert.rejects(registrar(), /Dispositivo no autorizado/);
+  assert.equal((await como(null, `SELECT * FROM app.lista_blanca_iot($1)`, [sha(llave)])).length, 0);
+
+  // ── 5.3 Amenidades: reglas en SQL (UA422/UA409) y exclusión para choques ──
+  await como(
+    u.adminA1,
+    `UPDATE amenidades SET hora_apertura = '09:00', hora_cierre = '21:00', duracion_bloque_min = 60,
+            max_reservas_mes = 1, requiere_al_corriente = false WHERE id = $1`,
+    [AMEN_A1],
+  );
+  assert.equal(
+    (await como(u.propA1b, `UPDATE amenidades SET max_reservas_mes = 99 WHERE id = $1 RETURNING id`, [AMEN_A1])).length,
+    0,
+  );
+  const reservar = (
+    user: string,
+    unidad: string,
+    fecha: string,
+    hora: string,
+    bloques = 1,
+    clave: string | null = null,
+  ) =>
+    como(user, `SELECT app.reservar_amenidad($1, $2, $3, $4, $5, $6) AS id`, [
+      AMEN_A1,
+      unidad,
+      fecha,
+      hora,
+      bloques,
+      clave,
+    ]).then((r) => r[0].id);
+  await assert.rejects(reservar(u.propA1b, UA1B, '2030-03-10', '08:00'), /Fuera del horario/);
+  await assert.rejects(reservar(u.propA1b, UA1B, '2030-03-10', '20:00', 2), /Fuera del horario/);
+  await assert.rejects(reservar(u.propA1b, UA1B, '2030-03-10', '09:30'), /comienzo de un bloque/);
+  await assert.rejects(reservar(u.propA1b, UA1B, '2020-03-10', '10:00'), /en el pasado/);
+  const r1 = await reservar(u.propA1b, UA1B, '2030-03-10', '10:00', 2, 'res-1');
+  assert.equal(await reservar(u.propA1b, UA1B, '2030-03-10', '10:00', 2, 'res-1'), r1); // reintento
+  await assert.rejects(reservar(u.propA1, UA1, '2030-03-10', '11:00'), /ya está apartado/);
+  await assert.rejects(reservar(u.propA1b, UA1B, '2030-03-20', '15:00'), /ya usó sus 1/);
+  await assert.rejects(reservar(u.propB1, UB1, '2030-03-11', '10:00'), /Amenidad no encontrada/); // otro coto
+  await assert.rejects(reservar(u.propA1b, UA1, '2030-03-12', '10:00'), /row-level security/); // unidad ajena
+  await como(u.adminA1, `UPDATE amenidades SET requiere_al_corriente = true WHERE id = $1`, [AMEN_A1]);
+  await db.query(
+    `INSERT INTO cargos (coto_id, unidad_id, concepto_id, periodo, monto_original, saldo_pendiente, fecha_vencimiento)
+     VALUES ($1, $2, $3, '2019-01', 500, 500, '2019-01-10')`,
+    [A1, UA1, CONC_A1],
+  );
+  await assert.rejects(reservar(u.propA1, UA1, '2030-04-10', '10:00'), /adeudos vencidos/);
+
+  // ── 5.4 Dominio propio: solo cuenta verificado, y solo el worker lo verifica ──
+  await como(u.ownerA, `UPDATE organizaciones SET custom_domain = 'portal.alfa.mx' WHERE id = $1`, [ORG_A]);
+  const marca = (dominio: string) => como(null, `SELECT org_id FROM app.marca($1)`, [dominio]);
+  assert.equal((await marca('portal.alfa.mx')).length, 0); // pendiente
+  await assert.rejects(
+    como(u.ownerA, `UPDATE organizaciones SET dominio_estado = 'verificado' WHERE id = $1`, [ORG_A]),
+    /permission denied/,
+  );
+  await comoWorker(`UPDATE organizaciones SET dominio_estado = 'verificado', cf_hostname_id = 'cf1' WHERE id = $1`, [
+    ORG_A,
+  ]);
+  assert.deepEqual(await marca('portal.alfa.mx'), [{ org_id: ORG_A }]);
+  await como(u.ownerA, `UPDATE organizaciones SET custom_domain = 'otro.alfa.mx' WHERE id = $1`, [ORG_A]);
+  const org = (await db.query<Fila>(`SELECT dominio_estado, cf_hostname_id FROM organizaciones WHERE id = $1`, [ORG_A]))
+    .rows[0];
+  assert.deepEqual(org, { dominio_estado: 'pendiente', cf_hostname_id: null }); // cambiar reinicia la verificación
+  assert.equal((await marca('portal.alfa.mx')).length, 0);
+
+  // ── 5.5 Partners: usuario técnico org_admin, también bajo RLS; solo el owner crea y revoca ──
+  const hashP = sha('ac_live_prueba');
+  const crear = (user: string, org: string, ips: string[]) =>
+    como(user, `SELECT * FROM app.crear_llave_partner($1, 'ERP', ARRAY['read'], $2, $3, 'ac_live_AbC1', 'k1')`, [
+      org,
+      ips,
+      hashP,
+    ]);
+  await assert.rejects(crear(u.adminA1, ORG_A, ['10.0.0.1']), /Solo el dueño/);
+  await assert.rejects(crear(u.ownerA, ORG_B, ['10.0.0.1']), /Solo el dueño/);
+  await assert.rejects(crear(u.ownerA, ORG_A, []), /partner_api_keys_ck/); // sin IPs no hay llave
+  const [{ id: llaveP, creada }] = await crear(u.ownerA, ORG_A, ['10.0.0.1', '192.168.0.0/24']);
+  assert.equal(creada, true);
+  assert.deepEqual(await crear(u.ownerA, ORG_A, ['10.0.0.1']), [{ id: llaveP, creada: false }]); // reintento
+  const [p] = await como(null, `SELECT * FROM app.partner_por_llave($1)`, [hashP]);
+  assert.deepEqual([p.llave_id, p.org_id, p.scopes, p.tier], [llaveP, ORG_A, ['read'], 'tier_1']);
+  const cotosVisibles = async () =>
+    (await como(p.usuario_id, `SELECT id FROM cotos ORDER BY id`)).map((r: Fila) => r.id);
+  assert.deepEqual(await cotosVisibles(), [A1, A2].sort()); // su despacho, nunca el otro
+  await assert.rejects(comoWorker(`SELECT * FROM app.partner_por_llave($1)`, [hashP]), /permission denied/);
+  await assert.rejects(como(u.ownerB, `SELECT app.revocar_llave_partner($1)`, [llaveP]), /Llave no encontrada/);
+  await como(u.ownerA, `SELECT app.revocar_llave_partner($1)`, [llaveP]);
+  assert.equal((await como(null, `SELECT * FROM app.partner_por_llave($1)`, [hashP])).length, 0);
+  assert.deepEqual(await cotosVisibles(), []); // aunque conserve el texto de la llave
+});

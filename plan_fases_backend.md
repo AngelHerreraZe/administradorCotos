@@ -11,7 +11,7 @@
 | 2 | Finanzas: cargos, pagos manuales, egresos, reportes | — |
 | 3 | Pagos en línea, domiciliación, CFDI y cobro a despachos | — |
 | 4 | Comunicados, notificaciones, WhatsApp, IA, tickets y votaciones | 🔄 En auditoría (`f4-comunicacion`) |
-| 5 | Accesos, IoT, amenidades, marca blanca, API de partners y endurecimiento | — |
+| 5 | Accesos, IoT, amenidades, marca blanca, API de partners y endurecimiento | 🔄 En auditoría (`f5-completa`) |
 
 ---
 
@@ -838,11 +838,13 @@ Llaves `ac_live_<base62 de 32 bytes>`; se guarda SHA-256 y prefijo; `app.partner
 
 ### 5.7 Endurecimiento previo a la salida
 
-- [ ] k6: residentes (estado de cuenta, invitaciones), caseta (validar) y administración (resumen) con 1 000 VU: p95 < 200 ms, 0 errores 5xx.
-- [ ] Revisión contra OWASP API Security Top 10 (2023), con énfasis en BOLA (API1): una prueba E2E por recurso intentando acceder al de otro coto.
+- [ ] k6: residentes (estado de cuenta, invitaciones), caseta (validar) y administración (resumen) con 1 000 VU: p95 < 200 ms, 0 errores 5xx. **No cumple en local** (`infra/k6`, 1 proceso de API + Docker Desktop): 300 VU → 0 errores, p95 238 ms; 1 000 VU → p95 2.45 s y 409 errores 5xx (pool de transacciones agotado). Repetir con réplicas en staging.
+- [x] Revisión contra OWASP API Security Top 10 (2023), con énfasis en BOLA (API1): `infra/runbooks/owasp-api-2023.md` y `apps/api/test/e2e/bola.test.ts` (49 recursos de otro coto contra Postgres real).
 - [ ] Pentest externo antes del primer cliente mayorista.
-- [ ] Rotación probada de `DB_CTX_SECRET`, `MASTER_KEKS` (agregar versión y re-cifrar), llaves de pasarelas y de Evolution.
-- [ ] Cabeceras verificadas en producción (securityheaders.com o equivalente) contra la guía `security` de modern-web-guidance.
+- [x] Rotación probada de `DB_CTX_SECRET` (E2E, corte), `MASTER_KEKS` (agregar versión, recifrar, retirar) y procedimiento de llaves de pasarelas y de Evolution: `infra/runbooks/rotacion.md`.
+- [ ] Cabeceras verificadas en producción (securityheaders.com o equivalente) contra la guía `security` de modern-web-guidance. Verificadas en local con el arnés de k6; falta el dominio de producción.
+
+**Avance (28 nov 2026):** pases de visita (token SHA-256, código de 6 dígitos con reintento) y caseta (validar, entradas/salidas idempotentes, esperados con nombre de pila); IoT (`ac_dev_`, eventos idempotentes, lista blanca Ed25519 24 h, puente MQTT 5 mTLS); amenidades (reglas y `app.reservar_amenidad`); marca blanca (`GET /marca`, Cloudflare for SaaS, CORS con dominios verificados por caché del worker); partners (`ac_live_`, usuario técnico org_admin, aal2 solo con lista de IPs, límite por tier); `registros_acceso` particionada con purga por DROP a 90 días; ancla diaria con Object Lock y verificación semanal de la cadena; runbook de restauración PITR.
 
 ---
 

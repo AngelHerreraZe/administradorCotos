@@ -30,6 +30,7 @@ const app = createApp({
   encolarBilling: recursosRedis.encolarBilling,
   encolarNotificaciones: recursosRedis.encolarNotificaciones,
   encolarWhatsappEntrante: recursosRedis.encolarWhatsappEntrante,
+  cacheMarca: recursosRedis.cacheMarca,
   ...adaptadores,
 });
 

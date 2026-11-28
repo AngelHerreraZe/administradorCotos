@@ -66,12 +66,14 @@ export {
   type PayloadAutopay,
   type PayloadBilling,
   type PayloadCfdi,
+  type PayloadContinuidad,
   type PayloadCorreo,
   type PayloadFinanzas,
   type PayloadGobernanza,
   type PayloadNotificaciones,
   type PayloadPagosWebhook,
   type PayloadWhatsappEntrante,
+  REDIS_MARCA,
 } from './colas.ts';
 export const Uuid = z.uuid();
 export const Periodo = z.string().regex(/^\d{4}-(0[1-9]|1[0-2])$/, 'Usa el formato AAAA-MM');

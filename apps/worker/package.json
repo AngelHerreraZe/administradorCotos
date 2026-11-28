@@ -13,6 +13,7 @@
     "@admcotos/ai": "*",
     "@admcotos/cfdi": "*",
     "@admcotos/db": "*",
+    "@admcotos/iot": "*",
     "@admcotos/notifications": "*",
     "@admcotos/payments": "*",
     "@admcotos/shared": "*",

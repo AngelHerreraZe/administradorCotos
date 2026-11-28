@@ -24,6 +24,13 @@ test('cifrado: ida y vuelta, AAD por fila/tenant y rotación', () => {
   const v12 = keyringFromEnv(`1:${k1},2:${k2}`);
   assert.equal(decryptField(blob, ORG_A, 'coto_secretos.csd_password:c1', v12).toString(), 'CSD-PASSWORD');
   assert.equal(keyVersionOf(encryptField('x', ORG_A, 'ctx', v12)), 2);
+  // Rotación completa: recifrar con v2 (descifrar con el anillo 1+2), retirar v1 y seguir leyendo.
+  const ctxCampo = 'coto_secretos.csd_password:c1';
+  const recifrado = encryptField(decryptField(blob, ORG_A, ctxCampo, v12), ORG_A, ctxCampo, v12);
+  assert.equal(keyVersionOf(recifrado), 2);
+  const v2 = keyringFromEnv(`2:${k2}`);
+  assert.equal(decryptField(recifrado, ORG_A, ctxCampo, v2).toString(), 'CSD-PASSWORD');
+  assert.throws(() => decryptField(blob, ORG_A, ctxCampo, v2)); // lo no recifrado ya no se lee: no retires v1 antes
   assert.throws(() => keyringFromEnv('1:corta'));
 });
 

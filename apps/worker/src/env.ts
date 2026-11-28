@@ -11,6 +11,9 @@ export const COLAS = [
   'notificaciones',
   'gobernanza',
   'whatsappEntrante',
+  'continuidad',
+  /** Puente MQTT (mTLS) de dispositivos: proceso suscrito al broker, no una cola de BullMQ. */
+  'iot',
 ] as const;
 
 const Schema = z
@@ -52,6 +55,22 @@ const Schema = z
       .regex(/^(?:[0-9a-f]{2}){32,}$/i, 'hex de al menos 32 bytes')
       .optional(),
     SENTRY_DSN: z.url().optional(),
+    /** Continuidad: subdominios `<slug>.<BASE_DOMAIN>` para la caché de marca y CORS. */
+    BASE_DOMAIN: z
+      .string()
+      .regex(/^[a-z0-9.-]+.[a-z]{2,}$/)
+      .optional(),
+    /** Cloudflare for SaaS (custom hostnames). Sin ellas, los dominios propios se quedan pendientes. */
+    CLOUDFLARE_API_TOKEN: z.string().min(1).optional(),
+    CLOUDFLARE_ZONE_ID: z.string().min(1).optional(),
+    /** Bucket con Object Lock para el ancla diaria de la cadena de auditoría. */
+    S3_ANCLA_BUCKET: z.string().min(1).optional(),
+    ANCLA_RETENCION_DIAS: z.coerce.number().int().min(30).max(3650).default(400),
+    /** Puente MQTT 5: solo mqtts:// con certificado de cliente (rutas a PEM). */
+    MQTT_URL: z.url({ protocol: /^mqtts$/ }).optional(),
+    MQTT_CA_PATH: z.string().min(1).optional(),
+    MQTT_CERT_PATH: z.string().min(1).optional(),
+    MQTT_KEY_PATH: z.string().min(1).optional(),
   })
   .refine((e) => !e.WORKER_QUEUES.includes('auditoria') || e.AUDIT_LOG_HMAC_SECRET, {
     message: 'La cola auditoria requiere AUDIT_LOG_HMAC_SECRET',
@@ -83,6 +102,22 @@ const Schema = z
     message: 'La cola billing requiere STRIPE_SECRET_KEY',
     path: ['STRIPE_SECRET_KEY'],
   })
+  .refine((e) => !e.WORKER_QUEUES.includes('continuidad') || e.BASE_DOMAIN, {
+    message: 'La cola continuidad requiere BASE_DOMAIN',
+    path: ['BASE_DOMAIN'],
+  })
+  .refine((e) => !e.CLOUDFLARE_API_TOKEN === !e.CLOUDFLARE_ZONE_ID, {
+    message: 'CLOUDFLARE_API_TOKEN y CLOUDFLARE_ZONE_ID van juntas',
+    path: ['CLOUDFLARE_ZONE_ID'],
+  })
+  .refine((e) => !e.S3_ANCLA_BUCKET || (e.S3_ENDPOINT && e.S3_ACCESS_KEY_ID && e.S3_SECRET_ACCESS_KEY), {
+    message: 'S3_ANCLA_BUCKET requiere S3_ENDPOINT y credenciales S3_*',
+    path: ['S3_ANCLA_BUCKET'],
+  })
+  .refine(
+    (e) => !e.WORKER_QUEUES.includes('iot') || (e.MQTT_URL && e.MQTT_CA_PATH && e.MQTT_CERT_PATH && e.MQTT_KEY_PATH),
+    { message: 'El puente iot requiere MQTT_URL (mqtts) y MQTT_CA_PATH/CERT_PATH/KEY_PATH', path: ['MQTT_URL'] },
+  )
   .refine((e) => !e.EVOLUTION_URL === !e.EVOLUTION_API_KEY, {
     message: 'EVOLUTION_URL y EVOLUTION_API_KEY van juntas',
     path: ['EVOLUTION_API_KEY'],

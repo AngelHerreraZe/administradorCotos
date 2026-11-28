@@ -100,7 +100,7 @@ export function crearLimitadorTasa(redis: RedisRateClient): LimitadorTasa {
   };
 }
 
-function manejarFallo(c: Context<AppEnv>, err: unknown, falloCerrado: boolean): void {
+export function manejarFallo(c: Context<AppEnv>, err: unknown, falloCerrado: boolean): void {
   if (err instanceof RateLimiterRes) {
     const retryAfter = Math.max(1, Math.ceil(err.msBeforeNext / 1000));
     c.header('Retry-After', String(retryAfter));
@@ -139,10 +139,10 @@ export function limiteTasaPorUsuario(
   const falloCerrado = opts.falloCerrado ?? false;
 
   return async (c, next) => {
-    const auth = c.get('auth') as { usuarioId: string } | undefined;
+    const auth = c.get('auth') as { usuarioId: string; partner?: true } | undefined;
     const authPre = c.get('authPre') as { authId: string } | undefined;
     const sujeto = auth?.usuarioId ?? authPre?.authId;
-    if (sujeto) {
+    if (sujeto && !auth?.partner) {
       try {
         await limitador.consumir(sujeto, 300, 60, 'rl:u');
       } catch (err) {

@@ -90,11 +90,15 @@ model Organizacion {
   telefono      String? @db.VarChar(20)
 
   // Marca Blanca y Custom Domains
-  customDomain    String? @unique @map("custom_domain") @db.VarChar(255)
-  logoUrl         String? @map("logo_url")
-  colorPrimario   String? @default("#1E40AF") @map("color_primario") @db.VarChar(7)
-  colorSecundario String? @default("#3B82F6") @map("color_secundario") @db.VarChar(7)
-  faviconUrl      String? @map("favicon_url")
+  customDomain        String?   @unique @map("custom_domain") @db.VarChar(255)
+  logoUrl             String?   @map("logo_url")
+  colorPrimario       String?   @default("#1E40AF") @map("color_primario") @db.VarChar(7)
+  colorSecundario     String?   @default("#3B82F6") @map("color_secundario") @db.VarChar(7)
+  faviconUrl          String?   @map("favicon_url")
+  /// pendiente, verificado, fallido. Solo lo escribe el worker (Cloudflare for SaaS).
+  dominioEstado       String?   @map("dominio_estado") @db.VarChar(20)
+  cfHostnameId        String?   @map("cf_hostname_id") @db.VarChar(64)
+  dominioVerificadoEn DateTime? @map("dominio_verificado_en") @db.Timestamptz
 
   // Billing B2B Wholesale (solo el worker/back-office los modifica)
   stripeCustomerId     String? @map("stripe_customer_id") @db.VarChar(100)
@@ -143,20 +147,25 @@ model OrgMiembro {
 }
 
 model PartnerApiKey {
-  id          String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  orgId       String    @map("org_id") @db.Uuid
-  nombre      String    @db.VarChar(100)
-  keyPrefix   String    @map("key_prefix") @db.VarChar(16) // ej. "ac_live_7f8a"
-  keyHash     String    @unique @map("key_hash") @db.Char(64) // SHA-256 del secret
-  scopes      String[]  @default(["read"])
-  ipWhitelist String[]  @default([]) @map("ip_whitelist")
-  ultimoUso   DateTime? @map("ultimo_uso") @db.Timestamptz
-  activo      Boolean   @default(true)
-  createdAt   DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  orgId             String    @map("org_id") @db.Uuid
+  nombre            String    @db.VarChar(100)
+  keyPrefix         String    @map("key_prefix") @db.VarChar(16) // ej. "ac_live_7f8a"
+  keyHash           String    @unique @map("key_hash") @db.Char(64) // SHA-256 del secret
+  scopes            String[]  @default(["read"])
+  ipWhitelist       String[]  @default([]) @map("ip_whitelist")
+  ultimoUso         DateTime? @map("ultimo_uso") @db.Timestamptz
+  activo            Boolean   @default(true)
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  /// Usuario técnico org_admin de la llave: la API de partners también pasa por RLS.
+  usuarioId         String?   @map("usuario_id") @db.Uuid
+  claveIdempotencia String?   @unique @map("clave_idempotencia") @db.VarChar(100)
 
   organizacion Organizacion @relation(fields: [orgId], references: [id], onDelete: Cascade)
+  usuario      Usuario?     @relation(fields: [usuarioId], references: [id])
 
   @@index([orgId])
+  @@index([usuarioId], map: "partner_api_keys_usuario_idx")
   @@map("partner_api_keys")
 }
 
@@ -346,6 +355,7 @@ model Usuario {
   egresosAprobados     Egreso[]            @relation("EgresoAprobador")
   autopaysActivados    AutopayConfig[]     @relation("AutopayActivador")
   lecturasComunicados  ComunicadoLectura[]
+  llavesPartner        PartnerApiKey[]
   notifCorreo          Boolean             @default(true) @map("notif_correo")
   notifWhatsapp        Boolean             @default(true) @map("notif_whatsapp")
 
@@ -778,21 +788,22 @@ model Egreso {
 // ──────────────────────────────────────────────────────────────────────
 
 model InvitacionAcceso {
-  id             String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  cotoId         String    @map("coto_id") @db.Uuid
-  unidadId       String    @map("unidad_id") @db.Uuid
-  creadoPor      String    @map("creado_por") @db.Uuid
-  nombreInvitado String    @map("nombre_invitado") @db.VarChar(200)
-  tipo           String    @db.VarChar(30) // unico, temporal, frecuente, evento, proveedor, paqueteria
+  id                String    @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cotoId            String    @map("coto_id") @db.Uuid
+  unidadId          String    @map("unidad_id") @db.Uuid
+  creadoPor         String    @map("creado_por") @db.Uuid
+  nombreInvitado    String    @map("nombre_invitado") @db.VarChar(200)
+  tipo              String    @db.VarChar(30) // unico, temporal, frecuente, evento, proveedor, paqueteria
   /// SHA-256 (hex) del token del QR. El token en claro solo viaja al residente.
-  tokenHash      String    @unique @map("token_hash") @db.Char(64)
-  codigoNumerico String?   @map("codigo_numerico") @db.Char(6)
-  validoDesde    DateTime  @default(now()) @map("valido_desde") @db.Timestamptz
-  validoHasta    DateTime? @map("valido_hasta") @db.Timestamptz
-  maxUsos        Int?      @default(1) @map("max_usos") // NULL = ilimitado
-  usosActuales   Int       @default(0) @map("usos_actuales")
-  estado         String    @default("activo") @db.VarChar(20) // activo, usado, expirado, revocado
-  createdAt      DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  tokenHash         String    @unique @map("token_hash") @db.Char(64)
+  codigoNumerico    String?   @map("codigo_numerico") @db.Char(6)
+  validoDesde       DateTime  @default(now()) @map("valido_desde") @db.Timestamptz
+  validoHasta       DateTime? @map("valido_hasta") @db.Timestamptz
+  maxUsos           Int?      @default(1) @map("max_usos") // NULL = ilimitado
+  usosActuales      Int       @default(0) @map("usos_actuales")
+  estado            String    @default("activo") @db.VarChar(20) // activo, usado, expirado, revocado
+  createdAt         DateTime  @default(now()) @map("created_at") @db.Timestamptz
+  claveIdempotencia String?   @unique @map("clave_idempotencia") @db.VarChar(100)
 
   coto      Coto             @relation(fields: [cotoId], references: [id])
   unidad    Unidad           @relation(fields: [unidadId], references: [id])
@@ -805,12 +816,15 @@ model InvitacionAcceso {
   @@map("invitaciones_acceso")
 }
 
+/// Particionada por mes (fecha_hora); las particiones de más de 90 días se eliminan (LFPDPPP).
 model RegistroAcceso {
-  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  id             String   @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   cotoId         String   @map("coto_id") @db.Uuid
   invitacionId   String?  @map("invitacion_id") @db.Uuid
   unidadDestino  String?  @map("unidad_destino") @db.Uuid
   guardiaId      String?  @map("guardia_id") @db.Uuid
+  dispositivoId  String?  @map("dispositivo_id") @db.Uuid
+  eventoId       String?  @map("evento_id") @db.VarChar(100)
   tipoPersona    String   @map("tipo_persona") @db.VarChar(20)
   nombre         String?  @db.VarChar(200)
   placa          String?  @db.VarChar(15)
@@ -820,41 +834,53 @@ model RegistroAcceso {
   fechaHora      DateTime @default(now()) @map("fecha_hora") @db.Timestamptz
   createdAt      DateTime @default(now()) @map("created_at") @db.Timestamptz
 
-  coto       Coto              @relation(fields: [cotoId], references: [id])
-  invitacion InvitacionAcceso? @relation(fields: [invitacionId], references: [id])
-  unidad     Unidad?           @relation(fields: [unidadDestino], references: [id])
-  guardia    Usuario?          @relation(fields: [guardiaId], references: [id])
+  coto        Coto              @relation(fields: [cotoId], references: [id])
+  invitacion  InvitacionAcceso? @relation(fields: [invitacionId], references: [id])
+  unidad      Unidad?           @relation(fields: [unidadDestino], references: [id])
+  guardia     Usuario?          @relation(fields: [guardiaId], references: [id])
+  dispositivo DispositivoIot?   @relation(fields: [dispositivoId], references: [id])
 
+  @@id([id, fechaHora])
+  @@unique([dispositivoId, eventoId, fechaHora], map: "registros_acceso_evento_key")
+  @@unique([guardiaId, eventoId, fechaHora], map: "registros_acceso_manual_key")
   @@index([cotoId, fechaHora])
   @@index([unidadDestino, fechaHora])
   @@map("registros_acceso")
 }
 
 model DispositivoIot {
-  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  cotoId     String   @map("coto_id") @db.Uuid
-  nombre     String   @db.VarChar(100)
-  tipo       String   @db.VarChar(30) // lector_qr, antena_rfid, camara_lpr, pluma_vehicular
-  macAddress String?  @map("mac_address") @db.VarChar(17)
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cotoId            String   @map("coto_id") @db.Uuid
+  nombre            String   @db.VarChar(100)
+  tipo              String   @db.VarChar(30) // lector_qr, antena_rfid, camara_lpr, pluma_vehicular
+  macAddress        String?  @map("mac_address") @db.VarChar(17)
   /// SHA-256 de la API key del dispositivo: se emite una vez, nunca se descifra.
-  apiKeyHash String?  @unique @map("api_key_hash") @db.Char(64)
-  estado     String   @default("activo") @db.VarChar(20)
-  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+  apiKeyHash        String?  @unique @map("api_key_hash") @db.Char(64)
+  estado            String   @default("activo") @db.VarChar(20) // activo, revocado
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  claveIdempotencia String?  @unique @map("clave_idempotencia") @db.VarChar(100)
 
-  coto Coto @relation(fields: [cotoId], references: [id], onDelete: Cascade)
+  coto      Coto             @relation(fields: [cotoId], references: [id], onDelete: Cascade)
+  registros RegistroAcceso[]
 
   @@index([cotoId])
   @@map("dispositivos_iot")
 }
 
 model Amenidad {
-  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  cotoId       String   @map("coto_id") @db.Uuid
-  nombre       String   @db.VarChar(100)
-  tipo         String?  @db.VarChar(30)
-  capacidadMax Int?     @map("capacidad_max")
-  activo       Boolean  @default(true)
-  createdAt    DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id                  String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cotoId              String   @map("coto_id") @db.Uuid
+  nombre              String   @db.VarChar(100)
+  tipo                String?  @db.VarChar(30)
+  capacidadMax        Int?     @map("capacidad_max")
+  activo              Boolean  @default(true)
+  horaApertura        DateTime @default(dbgenerated("'08:00:00'::time")) @map("hora_apertura") @db.Time
+  horaCierre          DateTime @default(dbgenerated("'22:00:00'::time")) @map("hora_cierre") @db.Time
+  duracionBloqueMin   Int      @default(60) @map("duracion_bloque_min")
+  maxReservasMes      Int?     @map("max_reservas_mes")
+  requiereAlCorriente Boolean  @default(true) @map("requiere_al_corriente")
+  claveIdempotencia   String?  @unique @map("clave_idempotencia") @db.VarChar(100)
+  createdAt           DateTime @default(now()) @map("created_at") @db.Timestamptz
 
   coto          Coto          @relation(fields: [cotoId], references: [id], onDelete: Cascade)
   reservaciones Reservacion[]
@@ -864,16 +890,17 @@ model Amenidad {
 }
 
 model Reservacion {
-  id         String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
-  cotoId     String   @map("coto_id") @db.Uuid
-  amenidadId String   @map("amenidad_id") @db.Uuid
-  unidadId   String   @map("unidad_id") @db.Uuid
-  usuarioId  String   @map("usuario_id") @db.Uuid
-  fecha      DateTime @db.Date
-  horaInicio DateTime @map("hora_inicio") @db.Time
-  horaFin    DateTime @map("hora_fin") @db.Time
-  estado     String   @default("confirmada") @db.VarChar(20) // pendiente, confirmada, cancelada, completada, no_show
-  createdAt  DateTime @default(now()) @map("created_at") @db.Timestamptz
+  id                String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  cotoId            String   @map("coto_id") @db.Uuid
+  amenidadId        String   @map("amenidad_id") @db.Uuid
+  unidadId          String   @map("unidad_id") @db.Uuid
+  usuarioId         String   @map("usuario_id") @db.Uuid
+  fecha             DateTime @db.Date
+  horaInicio        DateTime @map("hora_inicio") @db.Time
+  horaFin           DateTime @map("hora_fin") @db.Time
+  estado            String   @default("confirmada") @db.VarChar(20) // pendiente, confirmada, cancelada, completada, no_show
+  createdAt         DateTime @default(now()) @map("created_at") @db.Timestamptz
+  claveIdempotencia String?  @unique @map("clave_idempotencia") @db.VarChar(100)
 
   coto     Coto     @relation(fields: [cotoId], references: [id])
   amenidad Amenidad @relation(fields: [amenidadId], references: [id])
