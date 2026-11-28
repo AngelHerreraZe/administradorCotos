@@ -1,7 +1,7 @@
 import type { Prisma } from '@admcotos/db';
 import { AppError } from '@admcotos/shared';
 import type { z } from '@hono/zod-openapi';
-import { conIdempotencia } from '../../lib/prisma.ts';
+import { conIdempotencia, exigirMiembro } from '../../lib/prisma.ts';
 import type { ComunicadoDto, CrearComunicado } from './schemas.ts';
 
 const select = {
@@ -72,6 +72,7 @@ export async function listar(
   limite: number,
   cursor?: string,
 ) {
+  await exigirMiembro(tx, cotoId);
   const filas = await tx.comunicado.findMany({
     where: { cotoId },
     orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
@@ -90,10 +91,11 @@ export async function listar(
 export async function publicar(tx: Prisma.TransactionClient, id: string): Promise<{ destinatarios: number }> {
   const actual = await tx.comunicado.findUnique({ where: { id }, select: { publicado: true } });
   if (!actual) throw new AppError(404, 'comunicado_no_encontrado', 'Comunicado no encontrado');
+  // Lo ve pero no es administración (p. ej. el comité): 403, esté o no publicado. La BD lo vuelve a validar.
+  const [perm] = await tx.$queryRaw<{ ok: boolean }[]>`
+    SELECT c.coto_id = ANY (app.cotos_admin()) AS ok FROM comunicados c WHERE c.id = ${id}::uuid`;
+  if (!perm?.ok) throw new AppError(403, 'sin_permiso', 'Solo la administración puede publicar comunicados');
   if (actual.publicado) {
-    const [perm] = await tx.$queryRaw<{ ok: boolean }[]>`
-      SELECT c.coto_id = ANY (app.cotos_admin()) AS ok FROM comunicados c WHERE c.id = ${id}::uuid`;
-    if (!perm?.ok) throw new AppError(403, 'sin_permiso', 'Solo la administración puede publicar comunicados');
     return { destinatarios: await tx.comunicadoLectura.count({ where: { comunicadoId: id } }) };
   }
   const [r] = await tx.$queryRaw<{ n: number }[]>`SELECT app.publicar_comunicado(${id}::uuid) AS n`;

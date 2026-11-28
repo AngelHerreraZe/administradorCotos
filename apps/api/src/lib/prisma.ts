@@ -5,6 +5,12 @@ export function esErrorPrisma(err: unknown, codigo: string): boolean {
   return typeof err === 'object' && err !== null && (err as { code?: string }).code === codigo;
 }
 
+/** 403 si quien consulta no es miembro activo del coto: en un listado, la RLS solo devolvería una lista vacía. */
+export async function exigirMiembro(tx: Prisma.TransactionClient, cotoId: string): Promise<void> {
+  const [perm] = await tx.$queryRaw<{ ok: boolean }[]>`SELECT (${cotoId}::uuid = ANY (app.cotos_miembro())) AS ok`;
+  if (!perm?.ok) throw new AppError(403, 'sin_permiso', 'No perteneces a este coto');
+}
+
 /**
  * Ejecuta una escritura tras confirmar visibilidad de la fila.
  * Si RLS bloquea el UPDATE (P2025), devuelve 403 sin revelar reglas internas.

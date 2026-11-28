@@ -37,8 +37,9 @@ export class EvolutionApiClient {
 
     const res = await fetch(url, { ...options, headers });
     if (!res.ok) {
-      const errorText = await res.text();
-      throw new Error(`Evolution API Error [${res.status}] en ${endpoint}: ${errorText}`);
+      // Sin el cuerpo: Evolution devuelve ahí el número y el JID del destinatario (PII en logs y Sentry).
+      await res.body?.cancel();
+      throw new Error(`Evolution API Error [${res.status}] en ${endpoint}`);
     }
 
     return res.json() as Promise<T>;

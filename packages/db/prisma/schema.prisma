@@ -904,6 +904,7 @@ model Comunicado {
   lecturas ComunicadoLectura[]
 
   @@index([cotoId, publicado, createdAt])
+  @@index([sectorId], map: "comunicados_sector_idx")
   @@map("comunicados")
 }
 
@@ -923,6 +924,7 @@ model ComunicadoLectura {
 
   @@id([comunicadoId, usuarioId])
   @@index([usuarioId, createdAt])
+  @@index([cotoId, comunicadoId], map: "comunicados_lectura_coto_idx")
   @@map("comunicados_lectura")
 }
 

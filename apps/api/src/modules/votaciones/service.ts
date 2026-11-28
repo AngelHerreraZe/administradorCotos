@@ -1,7 +1,7 @@
 import type { Prisma } from '@admcotos/db';
 import { AppError } from '@admcotos/shared';
 import type { z } from '@hono/zod-openapi';
-import { actualizarConRls, conIdempotencia } from '../../lib/prisma.ts';
+import { actualizarConRls, conIdempotencia, exigirMiembro } from '../../lib/prisma.ts';
 import type { CrearVotacion, EmitirVoto, ResultadosDto, VotacionDto } from './schemas.ts';
 
 const select = {
@@ -61,6 +61,7 @@ export async function listar(
   cotoId: string,
   q: { estado?: string | undefined; limite: number; cursor?: string | undefined },
 ) {
+  await exigirMiembro(tx, cotoId);
   const filas = await tx.votacion.findMany({
     where: { cotoId, ...(q.estado ? { estado: q.estado } : {}) },
     orderBy: [{ fechaInicio: 'desc' }, { id: 'asc' }],

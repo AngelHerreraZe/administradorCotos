@@ -13,12 +13,43 @@ export type ReencoladorNotificaciones = (
   opts: { jobId: string; delayMs?: number },
 ) => Promise<void>;
 
-/** WhatsApp de avisos: envío + contador diario por instancia (calentamiento del chip). */
+/** WhatsApp de avisos: envío + cupo diario por instancia (calentamiento del chip). */
 export interface CanalWhatsapp {
   enviarTexto(instancia: string, numero: string, texto: string): Promise<void>;
-  enviadosHoy(instancia: string, dia: string): Promise<number>;
-  registrarEnvio(instancia: string, dia: string): Promise<void>;
+  /** Reserva atómica de hasta `n` envíos sin pasar de `limite` en el día; devuelve cuántos concedió. */
+  reservar(instancia: string, dia: string, limite: number, n: number): Promise<number>;
+  /** Devuelve al cupo lo reservado que no se envió. */
+  liberar(instancia: string, dia: string, n: number): Promise<void>;
   esperar(ms: number): Promise<void>;
+}
+
+/**
+ * Cupo en Redis con INCRBY y devolución del exceso: atómico entre réplicas y con `concurrency` > 1
+ * (nunca leer-y-luego-reclamar). ponytail: si el proceso muere entre reservar y liberar, ese día se
+ * envía de menos (nunca de más).
+ */
+export function canalWhatsapp(
+  redis: Pick<Redis, 'incrby' | 'decrby' | 'expire'>,
+  evolution: Pick<EvolutionApiClient, 'sendTextMessage'>,
+): CanalWhatsapp {
+  const llave = (instancia: string, dia: string) => `wa:enviados:${instancia}:${dia}`;
+  return {
+    enviarTexto: async (instancia, numero, texto) => {
+      await evolution.sendTextMessage(instancia, numero, texto);
+    },
+    reservar: async (instancia, dia, limite, n) => {
+      const k = llave(instancia, dia);
+      const usado = await redis.incrby(k, n);
+      await redis.expire(k, 172_800);
+      const exceso = Math.min(n, Math.max(0, usado - limite));
+      if (exceso) await redis.decrby(k, exceso);
+      return n - exceso;
+    },
+    liberar: async (instancia, dia, n) => {
+      await redis.decrby(llave(instancia, dia), n);
+    },
+    esperar: (ms) => new Promise((r) => setTimeout(r, ms)),
+  };
 }
 
 function horaLocal(fecha: Date, zona: string): { hora: number; minuto: number; dia: string } {
@@ -66,6 +97,8 @@ interface Destinatario {
   notif_whatsapp: boolean;
 }
 
+const conWhatsapp = (d: Destinatario) => Boolean(d.notif_whatsapp && d.telefono_verificado && d.telefono);
+
 /**
  * Atiende un lote del comunicado y encola el siguiente. Idempotente y seguro con réplicas: cada lote se
  * reclama en SQL (`notificado_en`, SKIP LOCKED) antes de enviar.
@@ -80,7 +113,7 @@ export async function procesarNotificacion(params: {
   reencolar: ReencoladorNotificaciones;
   log: Logger;
   ahora?: Date;
-}): Promise<{ resultado: 'fin' | 'lote' | 'silencio' | 'limite_whatsapp'; enviados: number }> {
+}): Promise<{ resultado: 'fin' | 'lote' | 'silencio'; enviados: number }> {
   const { comunicadoId } = params.payload;
   const ahora = params.ahora ?? new Date();
   const c = await params.prisma.comunicado.findUnique({
@@ -106,71 +139,84 @@ export async function procesarNotificacion(params: {
     return { resultado: 'silencio', enviados: 0 };
   }
 
-  // Calentamiento del chip: nunca reclamar más destinatarios que el cupo de WhatsApp que queda hoy.
   const instancia = params.whatsapp
     ? await params.prisma.evolutionInstance.findFirst({
         where: { cotoId: c.cotoId, activo: true },
         select: { instanceName: true, chipActivadoEn: true },
       })
     : null;
-  let cupo = LOTE_NOTIFICACIONES;
-  if (params.whatsapp && instancia) {
-    const antiguedadDias = Math.floor((ahora.getTime() - instancia.chipActivadoEn.getTime()) / 86_400_000);
-    const enviados = await params.whatsapp.enviadosHoy(instancia.instanceName, dia);
-    const { limiteMaximo } = checkWarmupLimit(antiguedadDias, enviados);
-    cupo = Math.min(cupo, limiteMaximo - enviados);
-    if (cupo <= 0) {
-      await params.reencolar(params.payload, {
-        jobId: `notif-${comunicadoId}-cupo-${dia}`,
-        delayMs: msHastaLas7(ahora, zona),
-      });
-      return { resultado: 'limite_whatsapp', enviados: 0 };
-    }
-  }
 
-  const lote = await params.prisma.$queryRaw<Destinatario[]>`
-    UPDATE comunicados_lectura l
-       SET notificado_en = now()
-      FROM usuarios us
-     WHERE l.comunicado_id = ${comunicadoId}::uuid
-       AND us.id = l.usuario_id
-       AND l.usuario_id IN (
-         SELECT x.usuario_id FROM comunicados_lectura x
-          WHERE x.comunicado_id = ${comunicadoId}::uuid AND x.notificado_en IS NULL
-          ORDER BY x.usuario_id
-          LIMIT ${cupo}::int
-            FOR UPDATE SKIP LOCKED)
-    RETURNING l.usuario_id, us.email::text AS email, us.telefono, us.telefono_verificado, us.notif_correo, us.notif_whatsapp
-  `;
-
-  const textoWhatsapp = `*${c.titulo}*\n\n${c.cuerpo}`;
+  let lote: Destinatario[] = [];
   let enviados = 0;
-  for (const d of lote) {
-    if (d.notif_correo && params.encolarCorreo) {
-      await params.encolarCorreo(
-        { plantilla: 'aviso', para: d.email, datos: { titulo: c.titulo, coto: c.coto.nombre, mensaje: c.cuerpo } },
-        { jobId: `com-${comunicadoId}-${d.usuario_id}` },
-      );
+  let cupoWhatsapp = 0;
+  let usadosWhatsapp = 0;
+  let enviadosWhatsapp = 0;
+  try {
+    lote = await params.prisma.$queryRaw<Destinatario[]>`
+      UPDATE comunicados_lectura l
+         SET notificado_en = now()
+        FROM usuarios us
+       WHERE l.comunicado_id = ${comunicadoId}::uuid
+         AND us.id = l.usuario_id
+         AND l.usuario_id IN (
+           SELECT x.usuario_id FROM comunicados_lectura x
+            WHERE x.comunicado_id = ${comunicadoId}::uuid AND x.notificado_en IS NULL
+            ORDER BY x.usuario_id
+            LIMIT ${LOTE_NOTIFICACIONES}::int
+              FOR UPDATE SKIP LOCKED)
+      RETURNING l.usuario_id, us.email::text AS email, us.telefono, us.telefono_verificado, us.notif_correo, us.notif_whatsapp
+    `;
+
+    // Calentamiento del chip: límite solo de WhatsApp. Correo y app salen para todo el lote; el cupo se
+    // reserva (atómico) solo por los destinatarios con WhatsApp de este lote.
+    // ponytail: el WhatsApp que no cabe en el cupo del día se omite (la persona recibe correo y lo ve en la
+    // app). Diferirlo exige estado por canal; o Meta Cloud API para avisos masivos (plan §8).
+    const elegibles = lote.filter(conWhatsapp).length;
+    if (params.whatsapp && instancia && elegibles) {
+      const antiguedadDias = Math.floor((ahora.getTime() - instancia.chipActivadoEn.getTime()) / 86_400_000);
+      const { limiteMaximo } = checkWarmupLimit(antiguedadDias, 0);
+      cupoWhatsapp = await params.whatsapp.reservar(instancia.instanceName, dia, limiteMaximo, elegibles);
     }
-    if (params.whatsapp && instancia && d.notif_whatsapp && d.telefono_verificado && d.telefono) {
-      try {
-        await params.whatsapp.enviarTexto(instancia.instanceName, numeroWhatsapp(d.telefono), textoWhatsapp);
-        await params.whatsapp.registrarEnvio(instancia.instanceName, dia);
-        await params.whatsapp.esperar(calculateInterMessageDelay());
-      } catch (err) {
-        params.log.warn({ err, comunicadoId }, 'aviso WhatsApp no entregado');
+
+    const textoWhatsapp = `*${c.titulo}*\n\n${c.cuerpo}`;
+    for (const d of lote) {
+      if (d.notif_correo && params.encolarCorreo) {
+        await params.encolarCorreo(
+          { plantilla: 'aviso', para: d.email, datos: { titulo: c.titulo, coto: c.coto.nombre, mensaje: c.cuerpo } },
+          { jobId: `com-${comunicadoId}-${d.usuario_id}` },
+        );
       }
+      if (params.whatsapp && instancia && d.telefono && conWhatsapp(d) && usadosWhatsapp < cupoWhatsapp) {
+        usadosWhatsapp += 1;
+        try {
+          await params.whatsapp.enviarTexto(instancia.instanceName, numeroWhatsapp(d.telefono), textoWhatsapp);
+          enviadosWhatsapp += 1;
+          await params.whatsapp.esperar(calculateInterMessageDelay());
+        } catch (err) {
+          params.log.warn({ err, comunicadoId }, 'aviso WhatsApp no entregado');
+        }
+      }
+      enviados += 1;
     }
-    enviados += 1;
+  } catch (err) {
+    // El lote ya quedó reclamado: los que faltan no reciben aviso (sí lo ven en la app). Solo conteos, sin PII.
+    params.log.error({ comunicadoId, perdidos: lote.length - enviados }, 'lote de comunicado interrumpido');
+    throw err;
+  } finally {
+    if (params.whatsapp && instancia && cupoWhatsapp > enviadosWhatsapp) {
+      await params.whatsapp.liberar(instancia.instanceName, dia, cupoWhatsapp - enviadosWhatsapp);
+    }
   }
 
+  // Solo conteos: cuántos avisos de WhatsApp no cupieron hoy en el calentamiento del chip.
+  const sinCupoWhatsapp = instancia ? lote.filter(conWhatsapp).length - usadosWhatsapp : 0;
   const ultimo = lote.at(-1);
-  if (lote.length === cupo && ultimo) {
+  if (lote.length === LOTE_NOTIFICACIONES && ultimo) {
     await params.reencolar(params.payload, { jobId: `notif-${comunicadoId}-${ultimo.usuario_id}` });
-    params.log.info({ comunicadoId, enviados }, 'lote de comunicado enviado');
+    params.log.info({ comunicadoId, enviados, enviadosWhatsapp, sinCupoWhatsapp }, 'lote de comunicado enviado');
     return { resultado: 'lote', enviados };
   }
-  params.log.info({ comunicadoId, enviados }, 'comunicado notificado');
+  params.log.info({ comunicadoId, enviados, enviadosWhatsapp, sinCupoWhatsapp }, 'comunicado notificado');
   return { resultado: 'fin', enviados };
 }
 
@@ -193,20 +239,7 @@ export function iniciarNotificaciones(opts: {
       ...(o.delayMs ? { delay: o.delayMs } : {}),
     });
   };
-  const evolution = opts.evolution;
-  const whatsapp: CanalWhatsapp | undefined = evolution
-    ? {
-        enviarTexto: async (instancia, numero, texto) => {
-          await evolution.sendTextMessage(instancia, numero, texto);
-        },
-        enviadosHoy: async (instancia, dia) => Number((await opts.redis.get(`wa:enviados:${instancia}:${dia}`)) ?? 0),
-        registrarEnvio: async (instancia, dia) => {
-          const llave = `wa:enviados:${instancia}:${dia}`;
-          await opts.redis.multi().incr(llave).expire(llave, 172_800).exec();
-        },
-        esperar: (ms) => new Promise((r) => setTimeout(r, ms)),
-      }
-    : undefined;
+  const whatsapp = opts.evolution ? canalWhatsapp(opts.redis, opts.evolution) : undefined;
 
   const worker = new Worker(
     'notificaciones',

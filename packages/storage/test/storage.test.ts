@@ -30,6 +30,14 @@ describe('@admcotos/storage', () => {
     );
 
     expect(() => llaveParaArchivo('no-uuid', COTO_ID, 'comprobantes', 'image/png')).toThrow(AppError);
+    // Nombre fijo para reintentos: la misma llave cada vez; nada que no sea hex/guion
+    const fijo = 'a'.repeat(64);
+    expect(llaveParaArchivo(ORG_ID, COTO_ID, 'comprobantes', 'image/png', fijo)).toBe(
+      `${ORG_ID}/${COTO_ID}/comprobantes/${fijo}.png`,
+    );
+    expect(() => llaveParaArchivo(ORG_ID, COTO_ID, 'comprobantes', 'image/png', '../../x'.padEnd(40, 'a'))).toThrow(
+      AppError,
+    );
   });
 
   test('urlDeSubida genera POST prefirmado con restricciones MIME y límite de tamaño', async () => {

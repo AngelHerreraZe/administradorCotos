@@ -2,13 +2,16 @@ import crypto from 'node:crypto';
 import type { ClienteIa } from '@admcotos/ai';
 import type { PrismaClient } from '@admcotos/db';
 import type { PayloadNotificaciones } from '@admcotos/shared';
-import { pino } from 'pino';
-import { describe, expect, test } from 'vitest';
+import { EvolutionApiClient } from '@admcotos/whatsapp';
+import type { Redis } from 'ioredis';
+import { type Logger, pino } from 'pino';
+import { afterEach, describe, expect, test, vi } from 'vitest';
 import { loadEnv } from '../src/env.ts';
 import { type DepsBot, procesarMensajeBot } from '../src/processors/bot.ts';
 import { procesarGobernanza } from '../src/processors/gobernanza.ts';
 import {
   type CanalWhatsapp,
+  canalWhatsapp,
   enSilencio,
   LOTE_NOTIFICACIONES,
   msHastaLas7,
@@ -75,16 +78,50 @@ function prismaComunicado(n: number, opts: { prioridad?: string; chipDias?: numb
   return { prisma, filas };
 }
 
+/** Redis falso: cada comando es atómico, como en Redis, pero cede el turno para intercalar lotes concurrentes. */
+function redisFalso() {
+  const datos = new Map<string, number>();
+  const turno = () => new Promise((r) => setImmediate(r));
+  const redis = {
+    incrby: async (k: string, n: number) => {
+      await turno();
+      datos.set(k, (datos.get(k) ?? 0) + n);
+      return datos.get(k);
+    },
+    decrby: async (k: string, n: number) => {
+      await turno();
+      datos.set(k, (datos.get(k) ?? 0) - n);
+      return datos.get(k);
+    },
+    expire: async () => 1,
+  } as unknown as Pick<Redis, 'incrby' | 'decrby' | 'expire'>;
+  return { redis, datos };
+}
+
+/** Canal real (cupo en Redis) con Evolution falso y sin las esperas anti-baneo. */
+function canalDePrueba(enviar: (numero: string) => Promise<unknown>) {
+  const { redis, datos } = redisFalso();
+  const canal: CanalWhatsapp = {
+    ...canalWhatsapp(redis, { sendTextMessage: async (_i: string, numero: string) => enviar(numero) }),
+    esperar: async () => {},
+  };
+  return { canal, datos };
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
+
 async function drenar(
   prisma: PrismaClient,
-  extra: { whatsapp?: CanalWhatsapp; ahora?: Date } = {},
+  extra: { whatsapp?: CanalWhatsapp; ahora?: Date; log?: Logger } = {},
 ): Promise<{ jobs: { jobId: string; delayMs?: number }[]; correos: string[] }> {
   const pendientes: { payload: PayloadNotificaciones; jobId: string; delayMs?: number }[] = [
     { payload: { accion: 'comunicado', comunicadoId: COMUNICADO_ID }, jobId: `notif-${COMUNICADO_ID}` },
   ];
   const jobs: { jobId: string; delayMs?: number }[] = [];
   const correos: string[] = [];
-  const { log } = capturarLogs();
+  const log = extra.log ?? capturarLogs().log;
   while (pendientes.length) {
     const job = pendientes.shift();
     if (!job) break;
@@ -137,28 +174,92 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
     expect((await drenar(urgente.prisma, { ahora: NOCHE })).correos).toHaveLength(300);
   });
 
-  test('WhatsApp respeta el calentamiento del chip: nunca más del límite diario', async () => {
-    const { prisma } = prismaComunicado(500, { chipDias: 3 }); // chip nuevo: 15/día
+  test('el calentamiento del chip limita solo WhatsApp: el correo sale hoy a todos', async () => {
+    const { prisma, filas } = prismaComunicado(500, { chipDias: 3 }); // chip nuevo: 15/día
     let enviados = 0;
     const esperas: number[] = [];
-    const whatsapp: CanalWhatsapp = {
-      enviarTexto: async (_i, numero) => {
-        expect(numero).toBe('523312345678');
-      },
-      enviadosHoy: async () => enviados,
-      registrarEnvio: async () => {
-        enviados += 1;
-      },
-      esperar: async (ms) => {
-        esperas.push(ms);
-      },
-    };
-    const { jobs, correos } = await drenar(prisma, { whatsapp });
-    // Solo la mitad tiene WhatsApp: cada lote reclama lo que queda del cupo (15, 7, 4, 2, 1) hasta agotarlo.
-    expect(enviados).toBe(15);
-    expect(correos).toHaveLength(29);
-    expect(jobs.at(-1)?.delayMs).toBe(msHastaLas7(MEDIODIA, ZONA)); // el resto, mañana a las 07:00
+    const { canal, datos } = canalDePrueba(async (numero) => {
+      expect(numero).toBe('523312345678');
+      enviados += 1;
+    });
+    const whatsapp: CanalWhatsapp = { ...canal, esperar: async (ms) => void esperas.push(ms) };
+    const { log, lineas } = capturarLogs();
+    const { jobs, correos } = await drenar(prisma, { whatsapp, log });
+    expect(correos).toHaveLength(500); // nada se difiere por el chip
+    expect(filas.every((f) => f.notificado)).toBe(true);
+    expect(jobs.some((j) => j.delayMs)).toBe(false);
+    expect(jobs).toHaveLength(500 / LOTE_NOTIFICACIONES + 1);
+    expect(enviados).toBe(15); // 250 con WhatsApp; solo caben 15 hoy, el resto se omite
     expect(esperas.every((ms) => ms >= 2_500 && ms <= 7_000)).toBe(true);
+    expect([...datos.values()]).toEqual([15]); // el contador refleja los envíos reales
+    const omitidos = lineas.map((l) => JSON.parse(l).sinCupoWhatsapp ?? 0).reduce((a, b) => a + b, 0);
+    expect(omitidos).toBe(250 - 15);
+  });
+
+  test('urgente de noche con el chip agotado: correo inmediato a todos, WhatsApp no pasa del límite', async () => {
+    const { prisma } = prismaComunicado(300, { prioridad: 'urgente', chipDias: 3 });
+    let enviados = 0;
+    const { canal } = canalDePrueba(async () => {
+      enviados += 1;
+    });
+    const { jobs, correos } = await drenar(prisma, { whatsapp: canal, ahora: NOCHE });
+    expect(correos).toHaveLength(300);
+    expect(jobs.some((j) => j.delayMs)).toBe(false);
+    expect(enviados).toBe(15);
+  });
+
+  test('WhatsApp: dos comunicados concurrentes del mismo coto no pasan juntos el límite diario', async () => {
+    let enviados = 0;
+    const { canal, datos } = canalDePrueba(async () => {
+      enviados += 1;
+    });
+    const a = prismaComunicado(500, { chipDias: 3 });
+    const b = prismaComunicado(500, { chipDias: 3 });
+    const [ra, rb] = await Promise.all([drenar(a.prisma, { whatsapp: canal }), drenar(b.prisma, { whatsapp: canal })]);
+    expect(ra.correos).toHaveLength(500); // ninguno espera a mañana por el cupo del otro
+    expect(rb.correos).toHaveLength(500);
+    expect(enviados).toBe(15); // entre los dos, exactamente el límite: ni más ni cupo perdido
+    expect([...datos.values()]).toEqual([15]);
+  });
+
+  test('un rechazo de Evolution no lleva el número del destinatario a los logs', async () => {
+    // Evolution responde 400 con el número y el JID en el cuerpo.
+    vi.stubGlobal(
+      'fetch',
+      async () =>
+        new Response(JSON.stringify({ number: '523312345678', jid: '523312345678@s.whatsapp.net' }), { status: 400 }),
+    );
+    const evolution = new EvolutionApiClient('http://evolution.test', 'k');
+    const { redis } = redisFalso();
+    const whatsapp: CanalWhatsapp = { ...canalWhatsapp(redis, evolution), esperar: async () => {} };
+    const { log, lineas } = capturarLogs();
+    const { prisma } = prismaComunicado(4, { chipDias: 30 });
+    await drenar(prisma, { whatsapp, log });
+    const todo = lineas.join('\n');
+    expect(todo).toContain('aviso WhatsApp no entregado');
+    expect(todo).toContain('[400]');
+    expect(todo).not.toContain('3312345678');
+  });
+
+  test('un fallo a medio lote registra cuántos destinatarios se perdieron, sin datos personales', async () => {
+    const { prisma } = prismaComunicado(10);
+    const { log, lineas } = capturarLogs();
+    let n = 0;
+    await expect(
+      procesarNotificacion({
+        prisma,
+        payload: { accion: 'comunicado', comunicadoId: COMUNICADO_ID },
+        log,
+        ahora: MEDIODIA,
+        reencolar: async () => {},
+        encolarCorreo: async () => {
+          if (++n === 4) throw new Error('redis caído');
+        },
+      }),
+    ).rejects.toThrow('redis caído');
+    const error = JSON.parse(lineas.find((l) => l.includes('interrumpido')) ?? '{}');
+    expect(error.perdidos).toBe(7);
+    expect(lineas.join('\n')).not.toContain('@example.test');
   });
 
   test('bot: la IA solo clasifica; coto y residente salen de la BD y todo corre con su contexto RLS', async () => {
@@ -167,6 +268,7 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
     const respuestas: string[] = [];
     const tickets: Record<string, unknown>[] = [];
     const pagos: Record<string, unknown>[] = [];
+    const subidas: string[] = [];
     let resuelve = true;
     let duplicado = false;
 
@@ -185,14 +287,22 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
         return [];
       },
       ticket: {
+        findUnique: async (q: { where: { claveIdempotencia: string } }) => {
+          const i = tickets.findIndex((t) => t.claveIdempotencia === q.where.claveIdempotencia);
+          return i < 0 ? null : { numero: 7 + i };
+        },
         create: async (a: { data: Record<string, unknown> }) => {
           tickets.push(a.data);
-          return { numero: 7 };
+          return { numero: 6 + tickets.length };
         },
       },
       votacion: { findMany: async () => [] },
       coto: { findUnique: async () => ({ orgId: ORG_ID }) },
       pago: {
+        findUnique: async (q: { where: { claveIdempotencia: string } }) => {
+          const p = pagos.find((x) => x.claveIdempotencia === q.where.claveIdempotencia);
+          return p ? { monto: { toString: () => String(p.monto) } } : null;
+        },
         create: async (a: { data: Record<string, unknown> }) => {
           if (duplicado) throw Object.assign(new Error('unique'), { code: 'P2002' });
           pagos.push(a.data);
@@ -232,7 +342,7 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
       modelo: 'm',
       log,
       esperar: async () => {},
-      subir: async () => undefined,
+      subir: async (llave: string) => void subidas.push(llave),
       evolution: {
         setPresence: async () => ({}),
         sendTextMessage: async (_i: string, _n: string, texto: string) => {
@@ -262,20 +372,34 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
     expect(contextos[0]?.[1]).toBe(COTO_ID);
 
     intencion = 'ticket';
-    expect((await procesarMensajeBot(deps, mensaje('Hay una fuga frente a mi casa'))).accion).toBe('ticket');
+    const fuga = mensaje('Hay una fuga frente a mi casa');
+    expect((await procesarMensajeBot(deps, fuga)).accion).toBe('ticket');
     expect(tickets[0]).toMatchObject({ cotoId: COTO_ID, reportadoPor: USUARIO_ID, unidadId: UNIDAD_ID });
+    expect(String(tickets[0]?.claveIdempotencia)).toMatch(/^wa:[0-9a-f]{64}$/);
+    // Reintento del job (p. ej. falló la respuesta): mismo folio, ningún ticket nuevo
+    expect((await procesarMensajeBot(deps, fuga)).accion).toBe('ticket');
+    expect(tickets).toHaveLength(1);
+    expect(respuestas.at(-1)).toContain('#7');
+    expect((await procesarMensajeBot(deps, mensaje('Otra fuga'))).accion).toBe('ticket');
+    expect(tickets).toHaveLength(2);
 
     // OCR: pago en revisión con la unidad de RLS, nunca confirmado; duplicado se avisa
-    expect(
-      (await procesarMensajeBot(deps, { ...mensaje(''), media: { tipo: 'imagen', mimetype: 'image/jpeg' } })).accion,
-    ).toBe('comprobante');
+    const foto = { ...mensaje(''), media: { tipo: 'imagen' as const, mimetype: 'image/jpeg' } };
+    expect((await procesarMensajeBot(deps, foto)).accion).toBe('comprobante');
     expect(pagos[0]).toMatchObject({
       estado: 'en_revision',
       unidadId: UNIDAD_ID,
       monto: '1500.00',
       claveRastreo: 'MBAN01',
     });
-    expect(String(pagos[0]?.comprobanteUrl)).toMatch(new RegExp(`^${ORG_ID}/${COTO_ID}/comprobantes/`));
+    expect(String(pagos[0]?.comprobanteUrl)).toMatch(
+      new RegExp(`^${ORG_ID}/${COTO_ID}/comprobantes/[0-9a-f]{64}\\.jpg$`),
+    );
+    // Reintento del mismo mensaje: confirma lo ya registrado, sin otro pago ni otro objeto en S3
+    await procesarMensajeBot(deps, foto);
+    expect(pagos).toHaveLength(1);
+    expect(subidas).toHaveLength(1);
+    expect(respuestas.at(-1)).toContain('Recibimos tu comprobante por $1500.00');
     duplicado = true;
     await procesarMensajeBot(deps, { ...mensaje(''), media: { tipo: 'imagen', mimetype: 'image/jpeg' } });
     expect(respuestas.at(-1)).toContain('ya estaba registrado');
@@ -326,9 +450,27 @@ describe('Fase 4: notificaciones, bot de WhatsApp y gobernanza', () => {
     expect(loadEnv(bot).WORKER_QUEUES).toEqual(['whatsappEntrante']);
     expect(() => loadEnv({ ...bot, WORKER_QUEUES: 'whatsappEntrante,notificaciones' })).toThrow(/se despliega sola/);
     expect(() => loadEnv({ ...bot, GEMINI_MODEL: undefined })).toThrow(/GEMINI_MODEL/);
-    expect(() => loadEnv({ ...base, WORKER_QUEUES: 'notificaciones', DB_CTX_SECRET: 'ab'.repeat(32) })).toThrow(
-      /solo lo recibe el despliegue del bot/,
-    );
+    expect(() =>
+      loadEnv({ ...base, NODE_ENV: 'production', WORKER_QUEUES: 'notificaciones', DB_CTX_SECRET: 'ab'.repeat(32) }),
+    ).toThrow(/solo lo recibe el despliegue del bot/);
     expect(loadEnv({ ...base, WORKER_QUEUES: 'notificaciones,gobernanza' }).WORKER_QUEUES).toHaveLength(2);
+    // El bot sigue exigiendo su secreto aunque venga vacío
+    expect(() => loadEnv({ ...bot, DB_CTX_SECRET: '' })).toThrow(/requiere DB_CTX_SECRET/);
+  });
+
+  test('env de desarrollo: el worker arranca con el mismo .env que la API (DB_CTX_SECRET vacío o hex)', () => {
+    const dev = {
+      NODE_ENV: 'development',
+      WORKER_DATABASE_URL: 'postgresql://app_worker:x@localhost/app',
+      REDIS_URL: 'redis://localhost:6379',
+      WORKER_QUEUES: 'auditoria,correo',
+      AUDIT_LOG_HMAC_SECRET: 'h'.repeat(32),
+      RESEND_API_KEY: 're_x',
+      EMAIL_FROM: 'a@b.mx',
+      S3_ACCESS_KEY_ID: '', // así vienen en .env.example
+      EVOLUTION_API_KEY: '',
+    };
+    expect(loadEnv({ ...dev, DB_CTX_SECRET: '' }).DB_CTX_SECRET).toBeUndefined();
+    expect(loadEnv({ ...dev, DB_CTX_SECRET: 'ab'.repeat(32) }).WORKER_QUEUES).toEqual(['auditoria', 'correo']);
   });
 });

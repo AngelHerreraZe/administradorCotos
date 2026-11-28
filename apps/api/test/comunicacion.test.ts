@@ -134,6 +134,11 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
     );
     const lista = await pedir(a, 'GET', `/cotos/${COTO_ID}/comunicados`);
     expect(((await lista.json()) as { datos: { leidoEn: string }[] }).datos[0]?.leidoEn).toBe(fecha.toISOString());
+    expect((await pedir(a, 'GET', '/cotos/no-es-uuid/comunicados')).status).toBe(422);
+    expect((await pedir(a, 'GET', `/cotos/${COTO_ID}/comunicados?limite=0`)).status).toBe(422);
+    permiso = false; // no es miembro del coto: 403, no una lista vacía
+    expect((await pedir(a, 'GET', `/cotos/${OTRO_COTO_ID}/comunicados`)).status).toBe(403);
+    permiso = true;
 
     // Idempotencia: la segunda vez la clave choca y se devuelve el existente con 200
     const llave = { 'Idempotency-Key': crypto.randomUUID() };
@@ -150,6 +155,12 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
       },
     });
     expect((await pedir(sinPermiso, 'POST', `/cotos/${OTRO_COTO_ID}/comunicados`, nuevo)).status).toBe(403);
+
+    // El comité ve el borrador pero no es administración: 403 (no 404), igual que con uno ya publicado
+    permiso = false;
+    expect((await pedir(a, 'POST', `/comunicados/${ID}/publicar`)).status).toBe(403);
+    expect(encolados).toHaveLength(0);
+    permiso = true;
 
     // Publicar encola el fan-out después del commit; repetir no republica y reencola el mismo jobId
     const r1 = await pedir(a, 'POST', `/comunicados/${ID}/publicar`);
@@ -184,6 +195,7 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
       updatedAt: fecha,
     };
     let duplicar = false;
+    let comentarioDuplicado = false;
     let esAdmin = true;
     let miembro = true;
     const comentario = {
@@ -209,7 +221,15 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
           return { ...fila, estado: 'en_proceso' };
         },
       },
-      ticketComentario: { create: async () => comentario, findMany: async () => [comentario] },
+      ticketComentario: {
+        create: async (q: { data: { esInterno: boolean } }) => {
+          if (q.data.esInterno && !esAdmin) throw pgError('42501'); // RLS: internos solo staff
+          if (comentarioDuplicado) throw prismaError('P2002');
+          return comentario;
+        },
+        findUnique: async () => comentario,
+        findMany: async () => [comentario],
+      },
       $queryRaw: async () => [{ ok: miembro }],
     });
     const nuevo = { titulo: 'Fuga', descripcion: 'Fuga en la calle', unidadId: UNIDAD_ID };
@@ -227,6 +247,8 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
     ).toBe(422);
     expect((await pedir(a, 'POST', `/cotos/${COTO_ID}/tickets`, { ...nuevo, titulo: '' })).status).toBe(422);
     expect((await pedir(a, 'GET', `/cotos/${COTO_ID}/tickets?estado=abierto`)).status).toBe(200);
+    expect((await pedir(a, 'GET', `/cotos/${COTO_ID}/tickets?estado=inventado`)).status).toBe(422);
+    expect((await pedir(a, 'GET', '/cotos/no-es-uuid/tickets')).status).toBe(422);
 
     const llave = { 'Idempotency-Key': crypto.randomUUID() };
     expect((await pedir(a, 'POST', `/cotos/${COTO_ID}/tickets`, nuevo, llave)).status).toBe(201);
@@ -250,7 +272,21 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
 
     expect((await pedir(a, 'POST', `/tickets/${ID}/comentarios`, { comentario: 'Gracias' })).status).toBe(201);
     expect((await pedir(a, 'POST', `/tickets/${ID}/comentarios`, { comentario: '' })).status).toBe(422);
+    // Residente (no staff) con comentario interno: RLS lo rechaza
+    expect((await pedir(a, 'POST', `/tickets/${ID}/comentarios`, { comentario: 'Nota', esInterno: true })).status).toBe(
+      403,
+    );
+    expect((await pedir(a, 'POST', `/tickets/${OTRO_COTO_ID}/comentarios`, { comentario: 'Hola' })).status).toBe(404);
+    const llaveCom = { 'Idempotency-Key': crypto.randomUUID() };
+    expect((await pedir(a, 'POST', `/tickets/${ID}/comentarios`, { comentario: 'Gracias' }, llaveCom)).status).toBe(
+      201,
+    );
+    comentarioDuplicado = true;
+    expect((await pedir(a, 'POST', `/tickets/${ID}/comentarios`, { comentario: 'Gracias' }, llaveCom)).status).toBe(
+      200,
+    );
     expect((await pedir(a, 'GET', `/tickets/${ID}/comentarios`)).status).toBe(200);
+    expect((await pedir(a, 'GET', `/tickets/${OTRO_COTO_ID}/comentarios`)).status).toBe(404);
 
     expect(
       (await pedir(a, 'POST', `/cotos/${COTO_ID}/tickets/adjunto-url`, { contentType: 'image/jpeg' })).status,
@@ -262,8 +298,10 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
     expect(
       (await pedir(a, 'POST', `/cotos/${OTRO_COTO_ID}/tickets/adjunto-url`, { contentType: 'image/jpeg' })).status,
     ).toBe(403);
+    expect((await pedir(a, 'GET', `/cotos/${OTRO_COTO_ID}/tickets`)).status).toBe(403);
     const adj = await pedir(a, 'GET', `/tickets/${ID}/adjuntos`);
     expect(((await adj.json()) as { datos: string[] }).datos).toEqual([`https://s3.test/${fila.adjuntos[0]}`]);
+    expect((await pedir(a, 'GET', `/tickets/${OTRO_COTO_ID}/adjuntos`)).status).toBe(404);
   });
 
   test('votaciones: crear (422/403/idempotente), abrir programada, cerrar, votar y resultados agregados', async () => {
@@ -282,6 +320,8 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
     };
     let estado = 'borrador';
     let duplicar = false;
+    let esAdmin = true;
+    let miembro = true;
     let resultados: unknown[] = [
       {
         opcion_id: OPCION_ID,
@@ -303,10 +343,14 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
         },
         findUnique: async (q: { where: { id?: string } }) => (q.where.id === OTRO_COTO_ID ? null : { ...fila, estado }),
         findMany: async () => [fila],
-        update: async (q: { data: { estado: string } }) => ({ ...fila, estado: q.data.estado }),
+        update: async (q: { data: { estado: string } }) => {
+          if (!esAdmin) throw prismaError('P2025'); // RLS: solo administración actualiza
+          return { ...fila, estado: q.data.estado };
+        },
       },
       $queryRaw: async (s: TemplateStringsArray) => {
         const sql = s.join('?');
+        if (sql.includes('cotos_miembro')) return [{ ok: miembro }];
         if (sql.includes('app.votar')) {
           if (votoError) throw votoError;
           return [{ id: ID }];
@@ -348,12 +392,22 @@ describe('Fase 4: comunicados, tickets, votaciones y webhook de WhatsApp', () =>
     });
     expect((await pedir(residente, 'POST', `/cotos/${COTO_ID}/votaciones`, nueva)).status).toBe(403);
     expect((await pedir(a, 'GET', `/cotos/${COTO_ID}/votaciones?estado=activa`)).status).toBe(200);
+    expect((await pedir(a, 'GET', `/cotos/${COTO_ID}/votaciones?limite=500`)).status).toBe(422);
+    expect((await pedir(a, 'GET', '/cotos/no-es-uuid/votaciones')).status).toBe(422);
+    miembro = false;
+    expect((await pedir(a, 'GET', `/cotos/${OTRO_COTO_ID}/votaciones`)).status).toBe(403);
 
+    esAdmin = false; // comité o residente: ve la votación pero no puede abrirla
+    expect((await pedir(a, 'POST', `/votaciones/${ID}/abrir`)).status).toBe(403);
+    esAdmin = true;
     const abierta = await pedir(a, 'POST', `/votaciones/${ID}/abrir`);
     expect(((await abierta.json()) as { estado: string }).estado).toBe('programada'); // inicia mañana
     estado = 'activa';
     expect((await pedir(a, 'POST', `/votaciones/${ID}/abrir`)).status).toBe(409);
     expect((await pedir(a, 'POST', `/votaciones/${OTRO_COTO_ID}/abrir`)).status).toBe(404);
+    esAdmin = false;
+    expect((await pedir(a, 'POST', `/votaciones/${ID}/cerrar`)).status).toBe(403);
+    esAdmin = true;
     expect((await pedir(a, 'POST', `/votaciones/${ID}/cerrar`)).status).toBe(200);
     estado = 'cerrada';
     expect((await pedir(a, 'POST', `/votaciones/${ID}/cerrar`)).status).toBe(409);

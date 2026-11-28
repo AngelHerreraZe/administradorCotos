@@ -45,19 +45,22 @@ export async function procesarMensajeBot(deps: DepsBot, msg: PayloadWhatsappEntr
   }
   const ctx = { userId: quien.usuario_id, cotoId: quien.coto_id, aal: 'aal1' as const };
   const enTenant: EnTenant = (fn) => withTenant(deps.prisma, ctx, fn);
+  // Llave del mensaje: el job se reintenta (p. ej. si falla la respuesta) sin duplicar ticket, pago ni archivo.
+  const hash = crypto.createHash('sha256').update(`${msg.instancia}:${msg.mensajeId}`).digest('hex');
+  const clave = `wa:${hash}`;
 
   let accion: Accion;
   let respuesta: string;
   if (msg.media) {
     accion = 'comprobante';
-    respuesta = await registrarComprobante(deps, msg, quien.coto_id, enTenant);
+    respuesta = await registrarComprobante(deps, msg, quien.coto_id, enTenant, hash);
   } else {
     const texto = msg.texto ?? '';
     const intencion = await clasificarIntencion(texto, deps.ia, deps.modelo).catch(
       (): Intencion => ({ intencion: 'otro', resumen: '' }),
     );
     accion = intencion.intencion;
-    respuesta = await responderIntencion(intencion, texto, ctx, enTenant);
+    respuesta = await responderIntencion(intencion, texto, ctx, enTenant, clave);
   }
 
   await deps.evolution.setPresence(msg.instancia, msg.telefono, 'composing').catch(() => undefined);
@@ -74,6 +77,7 @@ async function responderIntencion(
   texto: string,
   ctx: { userId: string; cotoId: string },
   enTenant: EnTenant,
+  clave: string,
 ): Promise<string> {
   switch (intencion.intencion) {
     case 'estado_cuenta': {
@@ -99,6 +103,8 @@ async function responderIntencion(
     case 'ticket':
     case 'humano': {
       const ticket = await enTenant(async (tx) => {
+        const previo = await tx.ticket.findUnique({ where: { claveIdempotencia: clave }, select: { numero: true } });
+        if (previo) return previo;
         const unidades = await tx.$queryRaw<{ id: string }[]>`SELECT unnest(app.unidades_mias()) AS id`;
         return tx.ticket.create({
           data: {
@@ -107,6 +113,7 @@ async function responderIntencion(
             titulo: (intencion.resumen || 'Reporte por WhatsApp').slice(0, 200),
             descripcion: texto.slice(0, 5_000) || '(sin texto)',
             categoria: intencion.intencion === 'humano' ? 'whatsapp_humano' : 'whatsapp',
+            claveIdempotencia: clave,
             ...(unidades.length === 1 && unidades[0] ? { unidadId: unidades[0].id } : {}),
           },
           select: { numero: true },
@@ -141,7 +148,17 @@ async function registrarComprobante(
   msg: PayloadWhatsappEntrante,
   cotoId: string,
   enTenant: EnTenant,
+  hash: string,
 ): Promise<string> {
+  const clave = `wa:${hash}`;
+  const recibido = (monto: string) =>
+    `Recibimos tu comprobante por $${monto} MXN. Quedó en revisión; la administración lo confirmará.`;
+  // Reintento del mismo mensaje: ya quedó registrado; no se descarga, lee ni sube otra vez.
+  const previo = await enTenant((tx) =>
+    tx.pago.findUnique({ where: { claveIdempotencia: clave }, select: { monto: true } }),
+  );
+  if (previo) return recibido(previo.monto.toString());
+
   const media = await deps.evolution.getBase64FromMediaMessage(msg.instancia, msg.mensajeId);
   const mime = media.mimetype.split(';')[0]?.trim() ?? '';
   const bytes = Buffer.from(media.base64, 'base64');
@@ -165,7 +182,7 @@ async function registrarComprobante(
   );
   if (!datos?.monto) return 'No pude leer el monto del comprobante. Regístralo desde la app, por favor.';
 
-  const llave = llaveParaArchivo(contexto.orgId, cotoId, 'comprobantes', mime as TipoArchivoPermitido);
+  const llave = llaveParaArchivo(contexto.orgId, cotoId, 'comprobantes', mime as TipoArchivoPermitido, hash);
   await deps.subir(llave, bytes, mime);
   const monto = datos.monto;
   try {
@@ -179,7 +196,7 @@ async function registrarComprobante(
           gateway: 'manual',
           comprobanteUrl: llave,
           estado: 'en_revision', // la sugerencia del OCR nunca confirma un pago
-          claveIdempotencia: `wa:${crypto.createHash('sha256').update(`${msg.instancia}:${msg.mensajeId}`).digest('hex').slice(0, 64)}`,
+          claveIdempotencia: clave,
           notas: [
             'Sugerido por OCR (WhatsApp)',
             datos.banco,
@@ -195,13 +212,14 @@ async function registrarComprobante(
       }),
     );
   } catch (err) {
+    // Clave de rastreo ya registrada por otro mensaje: es un duplicado real, no un reintento.
     // ponytail: el objeto ya subido queda huérfano en este caso; lo limpia la retención del bucket.
     if ((err as { code?: string }).code === 'P2002') {
       return 'Ese comprobante ya estaba registrado. Si crees que es un error, escribe "hablar con alguien".';
     }
     throw err;
   }
-  return `Recibimos tu comprobante por $${monto} MXN. Quedó en revisión; la administración lo confirmará.`;
+  return recibido(monto);
 }
 
 export function iniciarBot(opts: DepsBot & { connection: ConnectionOptions }) {

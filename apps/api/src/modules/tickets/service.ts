@@ -2,7 +2,7 @@ import type { Prisma } from '@admcotos/db';
 import { AppError } from '@admcotos/shared';
 import { validarLlaveObjeto } from '@admcotos/storage';
 import type { z } from '@hono/zod-openapi';
-import { actualizarConRls, conIdempotencia } from '../../lib/prisma.ts';
+import { actualizarConRls, conIdempotencia, exigirMiembro } from '../../lib/prisma.ts';
 import type { StorageService } from '../../types.ts';
 import type {
   ActualizarTicket,
@@ -112,6 +112,7 @@ export async function listar(
   cotoId: string,
   q: { estado?: string | undefined; limite: number; cursor?: string | undefined },
 ) {
+  await exigirMiembro(tx, cotoId);
   const filas = await tx.ticket.findMany({
     where: { cotoId, ...(q.estado ? { estado: q.estado } : {}) },
     orderBy: [{ createdAt: 'desc' }, { id: 'asc' }],
@@ -189,8 +190,7 @@ export async function urlSubidaAdjunto(
   datos: z.infer<typeof SolicitarUrlAdjunto>,
   storage: StorageService,
 ) {
-  const [perm] = await tx.$queryRaw<{ ok: boolean }[]>`SELECT (${cotoId}::uuid = ANY (app.cotos_miembro())) AS ok`;
-  if (!perm?.ok) throw new AppError(403, 'sin_permiso', 'No perteneces a este coto');
+  await exigirMiembro(tx, cotoId);
   const llave = storage.llaveParaArchivo(await orgDelCoto(tx, cotoId), cotoId, 'tickets', datos.contentType);
   return storage.urlDeSubida({ llave, contentType: datos.contentType });
 }

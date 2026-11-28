@@ -108,7 +108,8 @@ const Schema = z
       path: ['DB_CTX_SECRET'],
     },
   )
-  .refine((e) => e.WORKER_QUEUES.includes('whatsappEntrante') || !e.DB_CTX_SECRET, {
+  // Solo en producción: en desarrollo api y worker comparten el mismo `.env`, y la API exige DB_CTX_SECRET.
+  .refine((e) => e.NODE_ENV !== 'production' || e.WORKER_QUEUES.includes('whatsappEntrante') || !e.DB_CTX_SECRET, {
     message: 'DB_CTX_SECRET solo lo recibe el despliegue del bot',
     path: ['DB_CTX_SECRET'],
   });
@@ -116,7 +117,8 @@ const Schema = z
 export type Env = z.infer<typeof Schema>;
 
 export function loadEnv(source: NodeJS.ProcessEnv = process.env): Env {
-  const parsed = Schema.safeParse(source);
+  // `VAR=` en un .env cuenta como no definida (así vienen las variables de .env.example).
+  const parsed = Schema.safeParse(Object.fromEntries(Object.entries(source).filter(([, v]) => v !== '')));
   if (!parsed.success) throw new Error(`Variables de entorno inválidas:\n${z.prettifyError(parsed.error)}`);
   return parsed.data;
 }

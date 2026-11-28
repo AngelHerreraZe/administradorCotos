@@ -46,14 +46,19 @@ export function llaveParaArchivo(
   cotoId: string,
   categoria: CategoriaArchivo,
   contentType: TipoArchivoPermitido,
+  /** Nombre fijo (hex) para subidas que se reintentan, como el comprobante del bot; por defecto, aleatorio. */
+  nombre: string = crypto.randomUUID(),
 ): string {
+  if (!/^[0-9a-f-]{32,64}$/.test(nombre)) {
+    throw new AppError(422, 'parametro_invalido', 'Nombre de archivo inválido');
+  }
   const org = Uuid.safeParse(orgId);
   const coto = Uuid.safeParse(cotoId);
   if (!org.success || !coto.success) {
     throw new AppError(422, 'parametro_invalido', 'Identificador de organización o coto inválido para archivo');
   }
   const ext = EXT_POR_MIME[contentType];
-  return `${org.data.toLowerCase()}/${coto.data.toLowerCase()}/${categoria}/${crypto.randomUUID()}.${ext}`;
+  return `${org.data.toLowerCase()}/${coto.data.toLowerCase()}/${categoria}/${nombre}.${ext}`;
 }
 
 export function validarLlaveObjeto(llave: string): string {

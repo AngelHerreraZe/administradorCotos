@@ -1,9 +1,72 @@
 # Entrega: f4-comunicacion
 
 Tarea: Fase 4 — Comunicación, WhatsApp, IA, tickets y votaciones (`plan_fases_backend.md` §8)
-Ronda: 1
-Implementó: Claude Code, por excepción autorizada por el desarrollador (normalmente implementa Gemini). Por eso no puede auditar esta tarea; el dictamen lo debe emitir otro agente o un desarrollador.
+Ronda: 3
+Implementó: Claude Code, por excepción autorizada por el desarrollador (normalmente implementa Gemini).
 Huella base (`base.json`): `0c428ebf71266c43d4e072a194c7cf40d60bbcb051472ea0f9e09b43e2d15a8a`. Es el estado final de f2-f3, ronda 4, todavía sin auditar.
+
+## Ronda 3: corrección al dictamen de la ronda 2
+
+- **B1 · el calentamiento del chip ya no frena el correo** (`apps/worker/src/processors/notificaciones.ts`):
+  - Cada lote reclama siempre 100 destinatarios, y correo y app salen para todo el lote.
+  - El cupo de WhatsApp se reserva después de reclamar, de forma atómica (`canalWhatsapp.reservar`), y solo por los destinatarios del lote que tienen WhatsApp activo y verificado.
+  - Lo que no se usa se devuelve en `finally`.
+  - Desaparece el resultado `limite_whatsapp`. El cupo ya no difiere nada a las 07:00; solo lo hace el horario de silencio.
+- **Decisión: el WhatsApp que no cabe en el cupo del día se omite.** La persona recibe el correo, si lo tiene activo, y ve el comunicado en la app.
+  - El log registra `sinCupoWhatsapp` y `enviadosWhatsapp`, que son solo conteos.
+  - Está marcado con `ponytail:`. Diferirlo requeriría estado por canal en `comunicados_lectura`; la alternativa del plan §8 es Meta Cloud API para avisos masivos.
+  - Si se prefiere diferir, lo tiene que decidir el desarrollador (ver *Pendientes y dudas*).
+- **Pruebas** (`apps/worker/test/comunicacion.test.ts`):
+  - 500 destinatarios con chip de 15 al día: 500 correos hoy, sin diferimientos, 15 WhatsApp, y `sinCupoWhatsapp` suma 235.
+  - `urgente` de noche con chip nuevo: 300 correos inmediatos y 15 WhatsApp.
+  - Dos comunicados concurrentes del mismo coto: 500 correos cada uno y exactamente 15 WhatsApp entre los dos.
+
+## Ronda 2: correcciones al dictamen de la ronda 1
+
+- **B1 · env del worker** (`apps/worker/src/env.ts`):
+  - La regla «DB_CTX_SECRET solo lo recibe el bot» aplica solo con `NODE_ENV=production`.
+  - `loadEnv` trata `VAR=` como no definida, que es como vienen en `.env.example`.
+  - El bot sigue exigiendo `DB_CTX_SECRET`.
+  - Pruebas: «env de desarrollo…» (vacío y hex con colas `auditoria,correo`), producción sigue rechazando el secreto fuera del bot, y el bot rechaza el valor vacío.
+- **B2 · teléfono en errores de Evolution:**
+  - `packages/whatsapp/src/evolution-client.ts` ya no incluye el cuerpo de la respuesta en el error; solo el estado y el *endpoint*, que lleva el nombre de instancia y no el número.
+  - Prueba: el cliente real recibe con `fetch` falso un 400 cuyo cuerpo trae el número y el JID, y se verifica que el número no aparece en los logs.
+- **B3 · cupo de calentamiento** (`notificaciones.ts`):
+  - `canalWhatsapp` reserva el cupo antes de reclamar el lote, con `INCRBY` y devolución del exceso. Es atómico entre réplicas y con `concurrency: 2`.
+  - Al terminar el lote, o si falla, devuelve lo reservado que no se envió.
+  - Pruebas:
+    - dos comunicados concurrentes del mismo coto con chip de 15/día envían 15 o menos;
+    - el contador termina igual a los envíos reales.
+- **B4 · ticket del bot idempotente** (`bot.ts`):
+  - La llave `wa:<sha256(instancia:mensajeId)>` se calcula una vez por mensaje.
+  - El ticket la guarda en `clave_idempotencia`; antes de crear, se busca por esa llave.
+  - Prueba: el mismo mensaje procesado dos veces da un solo ticket y el mismo folio; un mensaje distinto crea otro.
+- **B5 · pruebas de API** (`apps/api/test/comunicacion.test.ts` y `me.test.ts`): están todos los casos de la tabla del dictamen.
+  - Para que listar en otro coto responda 403 (antes la RLS devolvía una lista vacía), los tres listados llaman a `exigirMiembro`, un helper nuevo en `apps/api/src/lib/prisma.ts` que comprueba `app.cotos_miembro()`. `urlSubidaAdjunto` lo reutiliza.
+- **M1:** `publicar` comprueba `cotos_admin` antes de mirar el estado, así que el comité recibe 403 tanto con un borrador como con uno ya publicado. Tiene prueba.
+- **M2:** índices `comunicados_sector_idx` y `comunicados_lectura_coto_idx` en la migración nueva de F4, que todavía no está en `main`, y su `@@index` en `schema.prisma`.
+- **M3:** si el pago del mensaje ya existe, se responde lo mismo que la primera vez, sin descargar, leer con OCR ni subir de nuevo.
+  - La llave del objeto es determinista: `llaveParaArchivo` acepta un nombre fijo en hex, que se valida, y su prueba está en `packages/storage`.
+  - «Ya estaba registrado» queda solo para una clave de rastreo duplicada real.
+- **M4:** si el lote se interrumpe, se registra `perdidos` (un conteo, sin datos personales). Tiene prueba.
+- **M5:** nuevos escenarios en `rls.test.ts`:
+  - `evolution_instances`: el staff la ve; los residentes y otro coto, no.
+  - `INSERT` directo en `comunicados_lectura`: el comité y el inquilino lo tienen rechazado.
+  - Preferencias de aviso: cada quien cambia las de su propia fila; las de otra fila dan 0 filas, y `telefono_verificado` da `permission denied`.
+
+**Verificaciones de la ronda 2:**
+
+- `npm ci` y `npm run db:generate`: OK.
+- `npm run check` con `TURBO_FORCE=true`: Biome sin errores; 21/21 tareas.
+  - api: 53.
+  - worker: 19.
+  - db: 20.
+  - storage: 3.
+  - ai, payments, cfdi, security y notifications: en verde.
+  - scripts: 4.
+- `npm run test:security`: 19/19.
+- `npm audit --omit=dev --audit-level=high`: 0 vulnerabilidades.
+- **Nota de entorno:** `vitest run --dir scripts` falla con «failed to find the current suite» si se lanza desde Git Bash con `cd /e/...`. La letra de unidad cambia de caso y vitest se carga dos veces. Desde PowerShell, o con la ruta `e:\…`, pasa. No es un fallo del código.
 
 ## Qué cambió
 
@@ -143,4 +206,5 @@ Huella base (`base.json`): `0c428ebf71266c43d4e072a194c7cf40d60bbcb051472ea0f9e0
 - **Orden de auditoría.** F4 se implementó sobre f2-f3, ronda 4, todavía sin auditar, en la misma carpeta. Al auditar f2-f3, sus cambios de la ronda 4 están entre su `manifiesto.json` y la huella `0c428ebf…` (el `base.json` de F4). Se recomienda auditar f2-f3 antes que F4.
 - **Webhooks fuera de `withTenant`.** `/webhooks/whatsapp` escribe en `webhook_events` con `prisma` directo, igual que Conekta y Stripe. Sigue pendiente la decisión de documentarlo en `AGENTS.md` §3 regla 1.
 - **Alta de `evolution_instances`.** Solo la puede hacer operaciones (`app_worker` o el dueño); falta definir ese flujo.
+- **WhatsApp sin cupo (ronda 3).** Hoy se omite y la persona conserva correo y app. Para diferirlo al día siguiente haría falta una columna por canal en `comunicados_lectura`, o bien Meta Cloud API para avisos masivos. Lo decide el desarrollador.
 - **Comprobantes huérfanos en S3.** Si un comprobante por WhatsApp resulta duplicado, el objeto ya subido queda sin dueño en el bucket; lo limpiaría la retención del bucket.

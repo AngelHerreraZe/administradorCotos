@@ -159,4 +159,40 @@ describe('/api/v1/me', () => {
     expect(ok.status).toBe(200);
     expect(await ok.json()).toMatchObject({ nombre: 'Ana María', telefono: '3312345678', aceptoAvisoPrivacidad: true });
   });
+
+  test('PATCH /me cambia las preferencias de aviso solo de la propia fila (422 si no son booleanas)', async () => {
+    let perfil = { id: USER_ID, nombre: 'Ana', notifCorreo: true, notifWhatsapp: true };
+    const updates: { where: { id: string }; data: Record<string, unknown> }[] = [];
+    const app = appConTx({
+      $queryRaw: async () => [],
+      usuario: {
+        update: async (q: { where: { id: string }; data: Record<string, unknown> }) => {
+          updates.push(q);
+          perfil = { ...perfil, ...q.data };
+          return { id: USER_ID };
+        },
+        findUnique: async () => ({ ...perfil, fechaAceptacionAviso: null }),
+      },
+      orgMiembro: { findMany: async () => [] },
+    });
+    const token = await firmarToken();
+    const patch = (body: unknown) =>
+      app.request('/api/v1/me', {
+        method: 'PATCH',
+        headers: { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+
+    expect((await patch({ notifCorreo: 'no' })).status).toBe(422);
+    expect((await patch({ notifWhatsapp: null })).status).toBe(422);
+    expect(updates).toHaveLength(0);
+
+    const ok = await patch({ notifCorreo: false, notifWhatsapp: true });
+    expect(ok.status).toBe(200);
+    expect(await ok.json()).toMatchObject({ notifCorreo: false, notifWhatsapp: true });
+    // El id sale del JWT (vía BD), nunca del cuerpo; el GRANT de columna en BD acota el resto (rls.test.ts)
+    expect(updates).toEqual([
+      { where: { id: USER_ID }, data: { notifCorreo: false, notifWhatsapp: true }, select: { id: true } },
+    ]);
+  });
 });

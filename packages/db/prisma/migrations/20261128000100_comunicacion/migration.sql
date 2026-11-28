@@ -8,6 +8,7 @@ ALTER TABLE comunicados
   ADD COLUMN publicado_en timestamptz,
   ADD COLUMN clave_idempotencia varchar(100);
 CREATE UNIQUE INDEX comunicados_clave_idempotencia_key ON comunicados (clave_idempotencia);
+CREATE INDEX comunicados_sector_idx ON comunicados (sector_id);
 
 ALTER TABLE comunicados
   ADD CONSTRAINT comunicados_prioridad_ck CHECK (prioridad IN ('normal', 'urgente')),
@@ -35,6 +36,7 @@ CREATE TABLE comunicados_lectura (
   CONSTRAINT comunicados_lectura_canal_ck CHECK (canal IS NULL OR canal IN ('app', 'correo', 'whatsapp'))
 );
 CREATE INDEX comunicados_lectura_usuario_idx ON comunicados_lectura (usuario_id, created_at);
+CREATE INDEX comunicados_lectura_coto_idx ON comunicados_lectura (coto_id, comunicado_id);
 CREATE INDEX comunicados_lectura_pendientes_idx ON comunicados_lectura (comunicado_id, usuario_id) WHERE notificado_en IS NULL;
 
 ALTER TABLE comunicados_lectura ENABLE ROW LEVEL SECURITY;

@@ -1227,6 +1227,48 @@ test('comunicación F4: segmento de morosos privado, lectura propia, bot resuelv
     /evolution_instances_nombre_ck/,
   );
   await db.query(`INSERT INTO evolution_instances (coto_id, instance_name) VALUES ($1, $2)`, [A1, `coto_${A1}`]);
+  // La instancia solo la ve el staff de su coto; residentes y otro coto, no
+  const instancias = async (user: string) =>
+    (await como(user, `SELECT count(*)::int AS n FROM evolution_instances`))[0].n;
+  assert.equal(await instancias(u.adminA1), 1);
+  assert.equal(await instancias(u.comiteA1), 1);
+  assert.equal(await instancias(u.propA1), 0);
+  assert.equal(await instancias(u.propB1), 0);
+
+  // Destinatarios: solo app.publicar_comunicado (administración) los inserta; nadie más se agrega a mano
+  await assert.rejects(
+    como(u.comiteA1, `INSERT INTO comunicados_lectura (comunicado_id, usuario_id, coto_id) VALUES ($1, $2, $3)`, [
+      cMor,
+      u.comiteA1,
+      A1,
+    ]),
+    /row-level security/,
+  );
+  await assert.rejects(
+    como(u.inqA1, `INSERT INTO comunicados_lectura (comunicado_id, usuario_id, coto_id) VALUES ($1, $2, $3)`, [
+      cMor,
+      u.inqA1,
+      A1,
+    ]),
+    /row-level security/,
+  );
+
+  // Preferencias de aviso: cada quien sobre su fila y solo esas columnas (la verificación, no)
+  assert.deepEqual(
+    await como(u.propA1, `UPDATE usuarios SET notif_whatsapp = false WHERE id = $1 RETURNING notif_whatsapp`, [
+      u.propA1,
+    ]),
+    [{ notif_whatsapp: false }],
+  );
+  assert.deepEqual(
+    await como(u.propA1, `UPDATE usuarios SET notif_correo = false WHERE id = $1 RETURNING id`, [u.inqA1]),
+    [],
+  );
+  await assert.rejects(
+    como(u.propA1, `UPDATE usuarios SET telefono_verificado = true WHERE id = $1`, [u.propA1]),
+    /permission denied/,
+  );
+  await db.query(`UPDATE usuarios SET notif_whatsapp = true WHERE id = $1`, [u.propA1]);
   await db.query(`UPDATE usuarios SET telefono = '+523312345678' WHERE id = $1`, [u.propA1]);
   await db.query(`UPDATE usuarios SET telefono_verificado = true WHERE id = $1`, [u.propA1]);
   await db.query(`UPDATE usuarios SET telefono = '+523300000001' WHERE id = $1`, [u.inqA1]); // sin verificar
