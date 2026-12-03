@@ -19,7 +19,7 @@
     "@admcotos/shared": "*",
     "@admcotos/storage": "*",
     "@admcotos/whatsapp": "*",
-    "@sentry/node": "11.19.0",
+    "@sentry/node": "11.20.0",
     "bullmq": "6.7.10",
     "ioredis": "6.1.0",
     "pino": "10.4.0",

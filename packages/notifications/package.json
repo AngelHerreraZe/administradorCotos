@@ -12,6 +12,6 @@
   },
   "dependencies": {
     "@admcotos/shared": "*",
-    "resend": "6.40.1"
+    "resend": "6.41.0"
   }
 }
