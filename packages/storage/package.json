@@ -12,8 +12,8 @@
   },
   "dependencies": {
     "@admcotos/shared": "*",
-    "@aws-sdk/client-s3": "3.1178.0",
-    "@aws-sdk/s3-presigned-post": "3.1178.0",
-    "@aws-sdk/s3-request-presigner": "3.1178.0"
+    "@aws-sdk/client-s3": "3.1181.0",
+    "@aws-sdk/s3-presigned-post": "3.1181.0",
+    "@aws-sdk/s3-request-presigner": "3.1181.0"
   }
 }
